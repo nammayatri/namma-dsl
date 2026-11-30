@@ -114,8 +114,15 @@ generateApiTypes (DefaultImports qualifiedImp simpleImp _packageImports _) apiRe
     codeBody' = generateCodeBody (mkCodeBody apiRead) input
     qualifiedModuleName = T.unpack ((T.pack apiTypesModulePrefix) <> _moduleName input)
 
+    -- Servant.Client is only used by the *APIs record. The module is generated
+    -- with -Wno-unused-imports, but the import is still noise once the client
+    -- tree is off.
     allSimpleImports :: [String]
-    allSimpleImports = mkDefaultImports <> simpleImp
+    allSimpleImports =
+      [ imp
+        | imp <- mkDefaultImports <> simpleImp,
+          isApiTreeClientGenerated apiRead || imp /= "Servant.Client"
+      ]
 
     mkDefaultImports :: [String]
     mkDefaultImports =
@@ -136,7 +143,15 @@ generateApiTypes (DefaultImports qualifiedImp simpleImp _packageImports _) apiRe
     allHandlersSignatures :: [String]
     allHandlersSignatures = case apiReadKind apiRead of
       UI -> []
-      DASHBOARD -> T.unpack <$> (concatMap handlerSignature (_apis input) <> concatMap handlerSignatureHelper (_apis input))
+      DASHBOARD ->
+        let publicSigs = concatMap handlerSignature (_apis input)
+            -- Helper signatures mention types that exist only on the client
+            -- tree (the *Helper synonym and the *APIs record).
+            helperSigs =
+              if isApiTreeClientGenerated apiRead
+                then concatMap handlerSignatureHelper (_apis input)
+                else []
+         in T.unpack <$> (publicSigs <> helperSigs)
 
     preventSameModuleImports :: [String] -> [String]
     preventSameModuleImports = filter (\x -> not (qualifiedModuleName `isInfixOf` x))
@@ -158,14 +173,22 @@ generateApiTypes (DefaultImports qualifiedImp simpleImp _packageImports _) apiRe
 mkCodeBody :: ApiRead -> ApisM ()
 mkCodeBody apiRead = do
   input <- ask
+  -- API_TREE_CLIENT is the retired dashboard proxy. Its contract is the helper
+  -- aggregate (`type API` of *Helper synonyms) plus the *APIs record that
+  -- unpacks it. DashboardAuth serves the public synonyms, so with the client
+  -- generator off those three are not emitted. Turning API_TREE_CLIENT back on
+  -- restores the old shape.
+  let emitClientTree = isApiTreeClientGenerated apiRead
   tellM . fromMaybe mempty $
     interpreter input $ do
       generateHaskellTypes (input ^. apiTypes . types)
       when (apiReadKind apiRead == DASHBOARD) $ do
-        generateAPITypeHelper API_TYPES apiRead
+        when emitClientTree $
+          generateAPITypeHelper API_TYPES apiRead
         generateServantApiType apiRead `mapM_` (input ^. apis)
-        generateClientsType
-        generateMkClientsType
+        when emitClientTree $ do
+          generateClientsType
+          generateMkClientsType
         generateUserActionType
 
 isHideSecretsInstanceDerived :: TypeObject -> Bool
@@ -259,9 +282,11 @@ generateServantApiType :: ApiRead -> ApiTT -> Writer CodeUnit
 generateServantApiType apiRead api = do
   tySynDW (TH.mkNameT $ mkApiName api) [] $ do
     apiTTToText apiRead API_TYPES api
-  whenJust (api ^. apiHelperApi) $ \_ -> do
-    tySynDW (TH.mkNameT $ mkApiNameHelper api) [] $ do
-      apiTTToTextHelper apiRead API_TYPES api
+  let emitClientTree = isApiTreeClientGenerated apiRead
+  when emitClientTree $
+    whenJust (api ^. apiHelperApi) $ \_ -> do
+      tySynDW (TH.mkNameT $ mkApiNameHelper api) [] $ do
+        apiTTToTextHelper apiRead API_TYPES api
 
 generateClientsType :: Writer CodeUnit
 generateClientsType = do
