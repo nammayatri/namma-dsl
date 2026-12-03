@@ -72,6 +72,12 @@ generateServantAPI (DefaultImports qualifiedImp simpleImp _packageImports _) api
         <> (if appServerDashboardAuth apiRead then ["Environment", "Domain.Types.Merchant", "Kernel.Types.Beckn.Context", "Kernel.Prelude", "Kernel.Types.Id"] else [])
         <> multipartImports
         <> actorInfoImports
+        <> ownershipCheckImports
+
+    -- Only a module with an @ownershipcheck: false@ endpoint carries the marker in
+    -- its API type, so only such a module imports it.
+    ownershipCheckImports :: [String]
+    ownershipCheckImports = ["Tools.NoOwnershipCheck" | any (not . (^. apiOwnershipCheck)) (_apis input)]
 
     actorInfoImports :: [String]
     actorInfoImports =
