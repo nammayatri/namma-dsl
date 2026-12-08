@@ -1,0 +1,22 @@
+imports:
+  Day: Data.Time
+  Int: Kernel.Prelude
+  UTCTime: Kernel.Prelude
+
+module: Collection
+
+types:
+  CollectionList:
+    totalAmount: Int
+    date: Day
+
+apis:
+  - GET:
+      endpoint: /collectionHistory
+      params:
+        from: UTCTime
+        to: UTCTime
+      auth:
+        TokenAuth PROVIDER_TYPE
+      response:
+        type: CollectionList

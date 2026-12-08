@@ -1,39 +1,48 @@
-let outputPrefix =
-      "/Users/anirbandas/work/nWork/namma-dsl-main/lib/namma-dsl/tests/src-read-only/"
+let outputPrefix = "./tests/src-read-only/"
 
 let sqlOutputPaths =
       [ { _1 = outputPrefix ++ "/migrations", _2 = "atlas_app" } ]
 
 let outputPath =
       { _apiRelatedTypes = outputPrefix ++ "dashboard/Types"
+      , _extraApiRelatedTypes = outputPrefix ++ "Dashboard/Types/Extra"
+      , _extraApiRelatedCommonTypes = ""
       , _beamQueries = outputPrefix ++ "Storage/Queries"
       , _extraBeamQueries = outputPrefix ++ "Storage/Queries/Extra"
-      , _extraApiRelatedTypes = outputPrefix ++ "Dashboard/Types/Extra"
       , _cachedQueries = outputPrefix ++ "Storage/CachedQueries"
       , _extraCachedQueries = outputPrefix ++ "Storage/CachedQueries/Extra"
       , _beamTable = outputPrefix ++ "Storage/Beam"
       , _domainHandler = outputPrefix ++ "dashboard/Domain"
+      , _domainHandlerDashboard = ""
       , _domainType = outputPrefix ++ "Domain/Types"
       , _servantApi = outputPrefix ++ "dashboard/API"
       , _servantApiDashboard = outputPrefix ++ "dashboard/Dashboard"
+      , _servantApiDashboardAuth = ""
+      , _servantApiClient = ""
       , _sql = sqlOutputPaths
       , _purescriptFrontend = ""
-      , _domainHandlerDashboard = ""
+      , _configPilot = ""
       }
 
 let GeneratorType =
       < SERVANT_API
       | SERVANT_API_DASHBOARD
-      | SERVANT_API_TREE
+      | SERVANT_API_DASHBOARD_AUTH
+      | API_TREE
+      | API_TREE_DASHBOARD
+      | API_TREE_DASHBOARD_AUTH
+      | API_TREE_COMMON
+      | API_TREE_CLIENT
       | API_TYPES
       | DOMAIN_HANDLER
+      | DOMAIN_HANDLER_DASHBOARD
       | BEAM_QUERIES
       | CACHED_QUERIES
       | BEAM_TABLE
       | DOMAIN_TYPE
       | SQL
       | PURE_SCRIPT_FRONTEND
-      | DOMAIN_HANDLER_DASHBOARD
+      | CONFIG_PILOT
       >
 
 let ImportType = < SIMPLE | QUALIFIED >
@@ -200,6 +209,7 @@ in  { _output = outputPath
       { _sqlTypeMapper = sqlMapper
       , _extraDefaultFields = extraDefaultFields
       , _defaultCachedQueryKeyPrefix = "driverOffer:"
+      , _cacheFlowType = None Text
       }
     , _defaultImports = defaultImports
     , _defaultTypeImportMapper = defaultTypeImportMapper
@@ -213,8 +223,15 @@ in  { _output = outputPath
       , GeneratorType.SERVANT_API
       , GeneratorType.SERVANT_API_DASHBOARD
       ]
+    , _packageMapping = [] : List { _1 : GeneratorType, _2 : Text }
     , _apiKind = ApiKind.DASHBOARD
-    , _clientFunction = None Text
-    , _endpointPrefix = None Text
-    , _folderName = None Text
+    , _serverName = Some "TEST_BACKEND"
+    , _endpointPrefix = Some "TEST"
+    , _folderName = Some "Test"
+    , _apiDashboardPrefix = None Text
+    , _serverNameTypePrefix = None Text
+    , _appServerDashboardAuth = None Bool
+    , _capabilityBaseline = None Text
+    , _migrationParams =
+        [] : List { _migrationName : Text, _migrationParam : Optional Text }
     }
