@@ -1,4 +1,4 @@
-module NammaDSL.Generator.Haskell.ApiTypes (generateApiTypes, ApiTypesCode (..)) where
+module NammaDSL.Generator.Haskell.ApiTypes (generateApiTypes, apiTypesUnits, ApiTypesCode (..)) where
 
 import Control.Lens ((^.))
 import Control.Monad (when)
@@ -173,23 +173,26 @@ generateApiTypes (DefaultImports qualifiedImp simpleImp _packageImports _) apiRe
 mkCodeBody :: ApiRead -> ApisM ()
 mkCodeBody apiRead = do
   input <- ask
+  tellM . fromMaybe mempty $ interpreter input (apiTypesUnits apiRead)
+
+apiTypesUnits :: ApiRead -> Writer CodeUnit
+apiTypesUnits apiRead = do
+  input <- ask
   -- API_TREE_CLIENT is the retired dashboard proxy. Its contract is the helper
   -- aggregate (`type API` of *Helper synonyms) plus the *APIs record that
   -- unpacks it. DashboardAuth serves the public synonyms, so with the client
   -- generator off those three are not emitted. Turning API_TREE_CLIENT back on
   -- restores the old shape.
   let emitClientTree = isApiTreeClientGenerated apiRead
-  tellM . fromMaybe mempty $
-    interpreter input $ do
-      generateHaskellTypes (input ^. apiTypes . types)
-      when (apiReadKind apiRead == DASHBOARD) $ do
-        when emitClientTree $
-          generateAPITypeHelper API_TYPES apiRead
-        generateServantApiType apiRead `mapM_` (input ^. apis)
-        when emitClientTree $ do
-          generateClientsType
-          generateMkClientsType
-        generateUserActionType
+  generateHaskellTypes (input ^. apiTypes . types)
+  when (apiReadKind apiRead == DASHBOARD) $ do
+    when emitClientTree $
+      generateAPITypeHelper API_TYPES apiRead
+    generateServantApiType apiRead `mapM_` (input ^. apis)
+    when emitClientTree $ do
+      generateClientsType
+      generateMkClientsType
+    generateUserActionType
 
 isHideSecretsInstanceDerived :: TypeObject -> Bool
 isHideSecretsInstanceDerived (TypeObject _ (_, (_, derive)) _) = "'HideSecrets" `elem` derive

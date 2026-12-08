@@ -129,5 +129,4 @@ tests:
     source-dirs:
       - tests
       - src
-    dependencies:
-      - namma-dsl
+    dependencies: []

@@ -239,7 +239,6 @@ test-suite namma-dsl-tests
     , lens
     , lens-aeson
     , mtl
-    , namma-dsl
     , parsec
     , pretty
     , process

@@ -1,29 +1,196 @@
-{-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE QuasiQuotes #-}
-
 module Main where
 
-import NammaDSL.App
-import NammaDSL.DSL.Parser.Storage (SQL_MANIPULATION, sqlCleanedLineParser)
+-- import NammaDSL.App
+-- import NammaDSL.DSL.Parser.Storage (SQL_MANIPULATION, sqlCleanedLineParser)
+import Control.Monad (unless)
+import Data.List (isInfixOf, isPrefixOf)
+import Data.Maybe (fromMaybe)
+import qualified Data.Set as Set
+import qualified Data.Text as T
+import NammaDSL.Config (ApiKind (..))
+import NammaDSL.DSL.Parser.API (apiParser')
+import NammaDSL.DSL.Syntax.API (ApiRead (..))
+import NammaDSL.Generator.Haskell.ApiTypes (apiTypesUnits)
+import NammaDSL.Lib.Interpreter (flattenInfixChains, interpreter, interpreterRaw, separateBracedClauses)
 import Prelude
 
-storageYamlFilePath :: FilePath
-storageYamlFilePath = "./tests/storage.yaml"
+-- storageYamlFilePath :: FilePath
+-- storageYamlFilePath = "./tests/storage.yaml"
 
-apiYamlFilePath :: FilePath
-apiYamlFilePath = "./tests/api.yaml"
+-- apiYamlFilePath :: FilePath
+-- apiYamlFilePath = "./tests/api.yaml"
 
-dashboardApiYamlFilePath :: FilePath
-dashboardApiYamlFilePath = "./tests/dashboard-api.yaml"
+-- dashboardApiYamlFilePath :: FilePath
+-- dashboardApiYamlFilePath = "./tests/dashboard-api.yaml"
 
-generateAllExample :: IO ()
-generateAllExample = do
-  runStorageGenerator "./tests/dsl-config.dhall" storageYamlFilePath
-  runApiGenerator "./tests/dsl-config.dhall" apiYamlFilePath
-  runApiGenerator "./tests/dsl-config.dhall" dashboardApiYamlFilePath
+-- generateAllExample :: IO ()
+-- generateAllExample = do
+--   runStorageGenerator "./tests/dsl-config.dhall" storageYamlFilePath
+--   runApiGenerator "./tests/dsl-config.dhall" apiYamlFilePath
+--   runApiGenerator "./tests/dsl-config.dhall" dashboardApiYamlFilePath
 
-sql :: String -> SQL_MANIPULATION -- Just for quick testing
-sql = sqlCleanedLineParser
+-- sql :: String -> SQL_MANIPULATION -- Just for quick testing
+-- sql = sqlCleanedLineParser
+
+singleEndpointYamlFilePath :: FilePath
+singleEndpointYamlFilePath = "./tests/single-endpoint-api.yaml"
+
+-- One endpoint, so the generator emits a hand-written two-clause FromJSON.
+-- That is the declaration GHC 9.8's TH printer breaks.
+testApiRead :: ApiRead
+testApiRead =
+  ApiRead
+    { apiTypesImportPrefix = "API.Types",
+      extraApiTypesImportPrefix = "API.Types.Extra",
+      extraApiCommonTypesImportPrefix = "API.Types.Common.Extra",
+      apiServantImportPrefix = "API",
+      apiServantDashboardImportPrefix = "API.Dashboard",
+      apiServantDashboardAuthImportPrefix = "API.Action.Dashboard",
+      apiDomainHandlerImportPrefix = "Domain.Action",
+      apiDomainHandlerDashboardImportPrefix = "Domain.Action.Dashboard",
+      apiClientImportPrefix = "API.Client",
+      apiDefaultTypeImportMapper =
+        [ ("Text", "Data.Text"),
+          ("Int", "Kernel.Prelude"),
+          ("Day", "Data.Time"),
+          ("UTCTime", "Kernel.Prelude"),
+          ("Maybe", "Kernel.Prelude")
+        ],
+      apiServerName = Nothing,
+      apiReadKind = DASHBOARD,
+      apiEndpointPrefix = Nothing,
+      apiFolderName = Nothing,
+      apiMigrationParams = [],
+      apiPackageMapping = [],
+      dashboardApiModulePrefix = "API.Dashboard",
+      serverNameTypeModulePrefix = "Domain.Types.ServerName",
+      apiCapabilityBaseline = Nothing :: Maybe (Set.Set T.Text),
+      apiAppServerDashboardAuth = False,
+      isApiTreeClientGenerated = False
+    }
 
 main :: IO ()
-main = pure () -- generateAllExample
+main = do
+  -- Uncomment for a local generation run, and leave it commented in commits.
+  -- The nammayatri flake builds this suite with namma-dsl: `check` is not
+  -- disabled, unlike the packages that set `check = false`. An uncommented
+  -- call would run the generators while that dependency is built and write
+  -- into src-read-only folder.
+  -- generateAllExample
+  checkInfixChains
+  checkMixedFixity
+  checkArrowTuple
+  checkWhereIsNotAClause
+  compareSingleEndpointPrint
+
+compareSingleEndpointPrint :: IO ()
+compareSingleEndpointPrint = do
+  (_, apiDef) <- apiParser' testApiRead singleEndpointYamlFilePath
+  -- The API_TYPES body as TH prints it, and as the generator writes it.
+  -- A single-endpoint module is the case GHC 9.8 breaks: its FromJSON has two
+  -- clauses inside `where { ... }` and the raw print has no semicolon.
+  let unit = apiTypesUnits testApiRead
+      before = fromMaybe "" (interpreterRaw apiDef unit)
+      after = fromMaybe "" (interpreter apiDef unit)
+      beforeClauses = parseJsonClauses before
+      afterClauses = parseJsonClauses after
+  putStrLn "parseJSON before:"
+  putStrLn (unlines beforeClauses)
+  putStrLn "parseJSON after:"
+  putStrLn (unlines afterClauses)
+  -- The first FromJSON in the module is the derived instance on the response
+  -- record. The broken print is the later hand-written two-clause parseJSON.
+  putStrLn ":> before:"
+  putStrLn (unlines (filter (":>" `isInfixOf`) (lines before)))
+  putStrLn ":> after:"
+  putStrLn (unlines (filter (":>" `isInfixOf`) (lines after)))
+  check "generated module has no two-clause parseJSON" $
+    length beforeClauses >= 2 && any ("parseJSON _" `isInfixOf`) beforeClauses
+  check "semicolon was not inserted on the first parseJSON clause" $
+    case (beforeClauses, afterClauses) of
+      (beforeClause : _, afterClause : _) -> endsWithSemi afterClause && not (endsWithSemi beforeClause)
+      _ -> False
+  check "parseJSON clauses differ by more than the semicolon" $
+    map (filter (/= ';')) afterClauses == map (filter (/= ';')) beforeClauses
+  check "raw print has no nested :>" $
+    hasNestedOp ":>" before
+  check "fixed print still nests :>" $
+    not (hasNestedOp ":>" after)
+  where
+    check msg ok = unless ok $ fail msg
+    parseJsonClauses src = takeWhile ("parseJSON" `isInfixOf`) $ dropWhile (not . ("parseJSON" `isInfixOf`)) (lines src)
+    endsWithSemi line = not (null line) && last (trimEnd line) == ';'
+    trimEnd = reverse . dropWhile isSpace' . reverse
+    isSpace' c = c == ' ' || c == '\t' || c == '\n' || c == '\r'
+    hasNestedOp op src = go src
+      where
+        go [] = False
+        go rest
+          | op `isPrefixOf` rest =
+            case dropWhile isSpace' (drop (length op) rest) of
+              '(' : _ -> True
+              _ -> go (drop 1 rest)
+          | otherwise = go (drop 1 rest)
+
+-- The Read instance of a folder UserActionType is one equation whose local
+-- where starts the next line and itself contains '='. That where must stay
+-- attached to readsPrec. Two parseJSON equations still need a semicolon.
+checkWhereIsNotAClause :: IO ()
+checkWhereIsNotAClause = do
+  let src =
+        unlines
+          [ "instance Text.Read.Read T",
+            "    where {readsPrec d' = Text.Read.readParen (d' > app_prec) expr",
+            "                         where {app_prec = 10",
+            "                                stripPrefix pref r = expr}}",
+            "instance FromJSON T",
+            "    where {parseJSON (String s) = pure C",
+            "           parseJSON _ = fail \"expected\"}"
+          ]
+      fixed = separateBracedClauses src
+  putStrLn "where before:"
+  putStrLn src
+  putStrLn "where after:"
+  putStrLn fixed
+  check "semicolon before inner where" $ not (";\n                         where" `isInfixOf` fixed)
+  check "semicolon between where bindings" $ "app_prec = 10;" `isInfixOf` fixed
+  check "semicolon between parseJSON clauses" $ "pure C;" `isInfixOf` fixed
+  where
+    check msg ok = unless ok $ fail msg
+
+checkInfixChains :: IO ()
+checkInfixChains = do
+  let chain = "\"list\" :> (QueryParam \"a\" T :> (MandatoryQueryParam \"personId\" (Kernel.Types.Id.Id Person) :> Get '[JSON] R))"
+      mixed = "\"communication\" :> (Post :<|> (Get :<|> Info))"
+      flatChain = "\"list\" :> QueryParam \"a\" T :> MandatoryQueryParam \"personId\" (Kernel.Types.Id.Id Person) :> Get '[JSON] R"
+      flatMixed = "\"communication\" :> (Post :<|> Get :<|> Info)"
+  check ":> chain" (flattenInfixChains chain) flatChain
+  check ":<|> grouped under :>" (flattenInfixChains mixed) flatMixed
+  where
+    check msg got want =
+      unless (got == want) $
+        fail (msg <> "\n got:  " <> got <> "\n want: " <> want)
+
+-- `:>` (infixr 4) and `:<|>` (infixr 3) flatten. `->` (infixr 0) is looser than
+-- both, so `(a -> b)` under `:<|>` stays, and so does `:<|>` under `:>`.
+checkMixedFixity :: IO ()
+checkMixedFixity = do
+  let src = "(TokenAuth :> \"wmb\" :> Get '[JSON] R) :<|> ((TokenAuth :> \"wmb\" :> Post '[JSON] S) :<|> ((a -> b) :<|> (\"p\" :> (A :<|> B))))"
+      want = "TokenAuth :> \"wmb\" :> Get '[JSON] R :<|> TokenAuth :> \"wmb\" :> Post '[JSON] S :<|> (a -> b) :<|> \"p\" :> (A :<|> B)"
+  check "mixed :> :<|> ->" (flattenInfixChains src) want
+  where
+    check msg got want =
+      unless (got == want) $
+        fail (msg <> "\n got:  " <> got <> "\n want: " <> want)
+
+-- A tuple is not an operator, so its parentheses stay. The arrow chain on the
+-- right is infixr, so the nested pair goes.
+checkArrowTuple :: IO ()
+checkArrowTuple = do
+  let src = "(A, B, C) -> (D -> E)"
+      want = "(A, B, C) -> D -> E"
+  check "tuple stays, arrow chain flattens" (flattenInfixChains src) want
+  where
+    check msg got want =
+      unless (got == want) $
+        fail (msg <> "\n got:  " <> got <> "\n want: " <> want)

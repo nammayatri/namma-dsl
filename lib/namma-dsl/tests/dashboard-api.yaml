@@ -32,8 +32,7 @@ apis:
         place: Text
         from: UTCTime
         to: UTCTime
-      auth:
-        TokenAuth PROVIDER_TYPE # FIXME
+      auth: ApiAuthV2
       response:
         type: CollectionList
   - GET:
@@ -41,7 +40,6 @@ apis:
       params:
         from: UTCTime
         to: UTCTime
-      auth:
-        TokenAuth PROVIDER_TYPE # FIXME
+      auth: ApiAuthV2
       response:
         type: '[AllFees]'

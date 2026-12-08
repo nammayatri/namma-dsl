@@ -350,6 +350,11 @@ appendE = foldl1 (~*)
 appendInfixE :: Q r TH.Exp -> NonEmpty (Q r TH.Exp) -> Q r TH.Exp
 appendInfixE operator = foldl1 (\acc e -> uInfixE acc operator e)
 
+-- Right-nested, so an infixr operator (`:>`, `:<|>`, `->`) keeps its meaning.
+-- GHC 9.8 parenthesizes that nesting for both UInfixT and InfixT: each operand
+-- is printed at opPrec, which is high enough to parenthesize the next infix
+-- node. A different fold here only moves the parens. The redundant ones are
+-- removed in NammaDSL.Lib.Interpreter.flattenInfixChains.
 appendInfixT :: TH.Name -> NonEmpty (Q r TH.Type) -> Q r TH.Type
 appendInfixT operator = foldr1 (\acc e -> uInfixT acc operator e)
 
