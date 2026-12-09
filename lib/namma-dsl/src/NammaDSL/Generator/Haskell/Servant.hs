@@ -1,7 +1,7 @@
-module NammaDSL.Generator.Haskell.Servant (handlerFunctionText, generateServantAPI, handlerSignature, apiTTToText) where
+module NammaDSL.Generator.Haskell.Servant (handlerFunctionText, generateServantAPI, handlerSignature, apiTTToText, appServerCustomHandlerModulePrefix) where
 
 import Control.Lens ((^.))
-import Control.Monad (forM_, when)
+import Control.Monad (forM_, unless, when)
 import Control.Monad.Reader (ask)
 import Data.List (find, intercalate, nub, stripPrefix)
 import qualified Data.List.NonEmpty as NE
@@ -102,8 +102,21 @@ generateServantAPI (DefaultImports qualifiedImp simpleImp _packageImports _) api
         -- app-server dashboard handler modules always need these (servant
         -- operators, the Flow handler wrappers, FlowHandler env); force them so a
         -- stale/older-generated module does not lose them on regeneration.
-        <> (if appServerDashboardAuth apiRead then ["Servant", "EulerHS.Prelude", "Kernel.Utils.Common", "Tools.Auth"] else [])
+        -- A spec import of the same module, including one with `hiding`, already
+        -- counts: forcing the bare name would undo that clause.
+        <> ( if appServerDashboardAuth apiRead
+               then filter (not . moduleAlreadyImported simpleImp) ["Servant", "EulerHS.Prelude", "Kernel.Utils.Common", "Tools.Auth"]
+               else []
+           )
         <> simpleImp
+
+    -- The module name is the first word, so "EulerHS.Prelude hiding (sortBy)"
+    -- is the same module as "EulerHS.Prelude".
+    moduleAlreadyImported :: [String] -> String -> Bool
+    moduleAlreadyImported present forced = importModule forced `elem` map importModule present
+
+    importModule :: String -> String
+    importModule = takeWhile (/= ' ')
 
     apiTypesImport :: [String]
     apiTypesImport = [apiTypesImportPrefix apiRead #. T.unpack (_moduleName input) | apiReadKind apiRead == DASHBOARD] -- we need API type for reexport
@@ -193,12 +206,12 @@ appServerUsesPublicApi apiRead apiT
   where
     publicUnits = mkApiSignatureUnits apiT
     helperUnits = mkApiSignatureUnitsHelper apiT
-    describe u = unitName u <> " :: " <> T.unpack (apiSignatureType u)
+    describe u = unitName u <> " :: " <> T.unpack (signatureTypeText u)
     unsafeUnits =
       [ describe u
         | u <- helperUnits,
           case find ((== unitName u) . unitName) publicUnits of
-            Just pu -> apiSignatureType pu /= apiSignatureType u
+            Just pu -> signatureTypeText pu /= signatureTypeText u
             Nothing -> not (apiHasOperatorArg apiT && isJust (sessionDerivedParam u))
       ]
         <> [ describe pu <> " (public only)"
@@ -228,6 +241,48 @@ generateAppServerApiType apiRead apiTT = do
       maybeToList (addAuthToApi apiRead SERVANT_API apiTT)
         <> [cT (apiTypesImportPrefix apiRead <> "." <> T.unpack moduleName' <> "." <> T.unpack appServerApiName)]
 
+-- Argument names the generator adds around the spec parameters.
+authArgName, merchantShortIdArgName, opCityArgName, dashboardUserArgName, reqArgName :: String
+authArgName = "auth"
+merchantShortIdArgName = "merchantShortId"
+opCityArgName = "opCity"
+dashboardUserArgName = "dashboardUser"
+reqArgName = "req"
+
+-- `handler` itself takes the merchant and city shared by every dashboard route.
+handlerMerchantName, handlerCityName :: String
+handlerMerchantName = "merchantId"
+handlerCityName = "city"
+
+-- Names bound by one generated endpoint, left to right.
+data HandlerNames = HandlerNames
+  { -- Whole handler pattern: the fixed prefix, then the spec parameters.
+    boundArgNames :: [String],
+    -- Spec parameters only. The prefix and the response are not here.
+    specArgNames :: [String],
+    -- Binding the actorInfo wrapper reads. Two values: "auth" or "dashboardUser".
+    actorArgName :: String
+  }
+
+mkHandlerNames :: ApiKind -> Bool -> Bool -> Bool -> ApiTT -> HandlerNames
+mkHandlerNames kind isAuth hasOperator usePublic apiT =
+  HandlerNames
+    { boundArgNames = fixedArgNames ++ specArgNames,
+      specArgNames,
+      actorArgName
+    }
+  where
+    units = case kind of
+      UI -> mkApiSignatureUnits apiT
+      DASHBOARD -> if usePublic then mkApiSignatureUnits apiT else mkApiSignatureUnitsHelper apiT
+    specArgNames = unitName <$> init units
+    fixedArgNames = case kind of
+      UI -> [authArgName | isAuth]
+      DASHBOARD -> merchantShortIdArgName : opCityArgName : [dashboardUserArgName | hasOperator]
+    actorArgName = case kind of
+      UI -> authArgName
+      DASHBOARD -> dashboardUserArgName
+
 generateAPIHandler :: ApiRead -> Writer CodeUnit
 generateAPIHandler apiRead = do
   input <- ask
@@ -254,12 +309,12 @@ generateAPIHandler apiRead = do
         DASHBOARD -> _ShortId ~~ _Merchant --> cT "Kernel.Types.Beckn.Context.City" --> defSignature
     mkPat = case apiReadKind apiRead of
       UI -> []
-      DASHBOARD -> [vP "merchantId", vP "city"]
+      DASHBOARD -> [vP handlerMerchantName, vP handlerCityName]
     mkExp api = do
       let defExp = vE (T.unpack $ handlerFunctionText api)
       case apiReadKind apiRead of
         UI -> defExp
-        DASHBOARD -> defExp ~* vE "merchantId" ~* vE "city"
+        DASHBOARD -> defExp ~* vE handlerMerchantName ~* vE handlerCityName
 
     isAuthPresent :: ApiTT -> Bool
     isAuthPresent apiT = case _authType apiT of
@@ -277,15 +332,6 @@ generateAPIHandler apiRead = do
       Just ApiTokenAuth -> True
       _ -> False
 
-    generateParamsExp :: Bool -> Int -> [Q TH.Exp]
-    generateParamsExp _ 0 = []
-    generateParamsExp useAuthWithTuple n =
-      ( if useAuthWithTuple
-          then vE "Control.Lens.over" ~* vE "Control.Lens._1" ~* cE "Kernel.Prelude.Just" ~* vE ("a" <> show n)
-          else vE ("a" <> show n)
-      ) :
-      generateParamsExp False (n - 1)
-
     handlerFunctionDef :: Text -> ApiTT -> Writer CodeUnit
     handlerFunctionDef moduleName' apiT = do
       let functionName = handlerFunctionText apiT
@@ -293,12 +339,12 @@ generateAPIHandler apiRead = do
           -- Only Helper parameters missing from the public shape come from the
           -- session; with none, both shapes take the same arguments.
           useSessionArgs = usePublic && not (null (helperExtraUnits apiT))
-          allTypes = case apiReadKind apiRead of
-            UI -> handlerSignature apiT
+          allTypes = signatureTypesTH $ case apiReadKind apiRead of
+            UI -> mkApiSignatureUnits apiT
             -- Public shape when the Helper's extra captures come from the session.
-            DASHBOARD -> if usePublic then handlerSignature apiT else handlerSignatureHelper apiT
-          showType = cT . T.unpack <$> filter (/= T.empty) (init allTypes)
-          handlerTypes = apiAuthTypeMapperServant (apiAppServerDashboardAuth apiRead) SERVANT_API apiT <> showType <> [cT "Environment.FlowHandler" ~~ cT (T.unpack $ last allTypes)]
+            DASHBOARD -> if usePublic then mkApiSignatureUnits apiT else mkApiSignatureUnitsHelper apiT
+          showType = init allTypes
+          handlerTypes = apiAuthTypeMapperServant (apiAppServerDashboardAuth apiRead) SERVANT_API apiT <> showType <> [cT "Environment.FlowHandler" ~~ last allTypes]
       TH.decsW $ do
         TH.sigDW (TH.mkNameT functionName) $ do
           TH.forallT [] [] $
@@ -315,16 +361,22 @@ generateAPIHandler apiRead = do
                 DASHBOARD -> length allTypes + (if hasOperatorArg then 2 else 1)
                 UI | isAuthPresent apiT -> length allTypes
                 UI -> length allTypes - 1
-          -- Arguments are named aN..a1 left to right, so the operator -- third
-          -- after merchant and city -- is a(paramsNumber - 2).
-          let operatorArgIndex = paramsNumber - 2
-              operatorArg = vE ("a" <> show operatorArgIndex)
-          let pats = [vP ("a" <> show n) | n <- reverse [1 .. paramsNumber]]
+          let names = mkHandlerNames (apiReadKind apiRead) (isAuthPresent apiT) hasOperatorArg usePublic apiT
+              argNames = boundArgNames names
+              operatorArg = vE dashboardUserArgName
+              merchantArg = vE merchantShortIdArgName
+              cityArg = vE opCityArgName
+          unless (length argNames == paramsNumber) $
+            error $
+              "Argument name count "
+                <> show (length argNames)
+                <> " does not match handler arity "
+                <> show paramsNumber
+                <> " for "
+                <> T.unpack functionName
+          let pats = vP <$> argNames
           let publicUnits = init (mkApiSignatureUnits apiT)
-              publicArgFor u =
-                case lookup (unitName u) (zip (unitName <$> publicUnits) [0 ..]) of
-                  Just i -> vE ("a" <> show (paramsNumber - 3 - i))
-                  Nothing -> operatorArg
+              publicArgFor u = vE (unitName u)
               -- A parameter the Helper adds that identifies the caller, taken
               -- from the verified operator. Optional query params are Maybe.
               sessionArgFor u =
@@ -340,33 +392,39 @@ generateAPIHandler apiRead = do
                   | u <- init (mkApiSignatureUnitsHelper apiT)
                 ]
           let dashboardParamsExp
-                | useSessionArgs =
-                  [vE ("a" <> show paramsNumber), vE ("a" <> show (paramsNumber - 1))] <> helperArgsExp
+                | useSessionArgs = [merchantArg, cityArg] <> helperArgsExp
                 | otherwise =
-                  [ vE ("a" <> show n)
-                    | n <- reverse [1 .. paramsNumber],
-                      not (hasOperatorArg && n == operatorArgIndex)
+                  [ vE name
+                    | name <- argNames,
+                      not (hasOperatorArg && name == dashboardUserArgName)
                   ]
+              wrapAuthTuple arg =
+                vE "Control.Lens.over" ~* vE "Control.Lens._1" ~* cE "Kernel.Prelude.Just" ~* arg
+              uiCallArgs
+                | isAuthPresent apiT && not (isApiTokenAuth apiT) && not (isDashboardAuth apiT) =
+                  wrapAuthTuple (vE authArgName) : (vE <$> specArgNames names)
+                | otherwise = vE <$> argNames
           let domainCallExp =
-                applyActorInfoWrapper (apiReadKind apiRead) (appServerDashboardAuth apiRead) apiT paramsNumber $
+                applyActorInfoWrapper (apiReadKind apiRead) (appServerDashboardAuth apiRead) apiT (actorArgName names) $
                   TH.appendE $
                     vE (domainHandlerModulePrefix <> T.unpack moduleName' #. T.unpack functionName)
                       NE.:| ( if apiReadKind apiRead == DASHBOARD
                                 then dashboardParamsExp
-                                else generateParamsExp (isAuthPresent apiT && (not $ isApiTokenAuth apiT) && not (isDashboardAuth apiT) && (apiReadKind apiRead /= DASHBOARD)) paramsNumber
+                                else uiCallArgs
                             )
               -- The hand-written handler takes exactly this handler's arguments,
               -- the verified operator included, and does the rest itself.
               customCallExp =
-                applyActorInfoWrapper (apiReadKind apiRead) (appServerDashboardAuth apiRead) apiT paramsNumber $
+                applyActorInfoWrapper (apiReadKind apiRead) (appServerDashboardAuth apiRead) apiT (actorArgName names) $
                   TH.appendE $
                     vE (appServerCustomHandlerModulePrefix apiRead <> "." <> T.unpack moduleName' #. T.unpack functionName)
-                      NE.:| [vE ("a" <> show n) | n <- reverse [1 .. paramsNumber]]
+                      NE.:| (vE <$> argNames)
               -- The body is decoded by now, so the audit row can carry it.
               endpointId = either error (\(f, m, e) -> intercalate "/" [f, m, e]) (mkFullUserActionType apiRead apiT)
               serverNameCtor = "Tools.Auth.DashboardUserAuth." <> fromMaybe (error "serverName should be provided for dashboard api") (apiServerName apiRead)
               requestArgExp
-                | apiT ^. apiAuditRequestBody && (isJust (apiT ^. apiReqType) || isJust (apiT ^. apiMultipartType)) = cE "Kernel.Prelude.Just" ~* vE "a1"
+                | apiT ^. apiAuditRequestBody && (isJust (apiT ^. apiReqType) || isJust (apiT ^. apiMultipartType)) =
+                  cE "Kernel.Prelude.Just" ~* vE reqArgName
                 | otherwise = TH.sigE (cE "Kernel.Prelude.Nothing") (cT "Kernel.Prelude.Maybe" ~~ cT "()")
               auditExp =
                 vE "Tools.Auth.DashboardUserAuth.auditDashboardAction"
@@ -378,15 +436,15 @@ generateAPIHandler apiRead = do
               -- Handler-entry merchant/city authorization (one-token-per-person):
               -- the token no longer carries merchant/city, so every operator-scoped
               -- dashboard route asserts the operator's access to the URL's merchant
-              -- and city here. Passes the verified operator (a<paramsNumber-2>) plus
-              -- the merchant (a<paramsNumber>) and city (a<paramsNumber-1>) captures
-              -- this handler already receives -- exactly like auditDashboardAction.
-              -- GET and POST alike (unlike audit, which is POST-only).
+              -- and city here. Passes the verified operator plus the merchant and
+              -- city captures this handler already receives -- exactly like
+              -- auditDashboardAction. GET and POST alike (unlike audit, which is
+              -- POST-only).
               enforceExp =
                 vE "Tools.Auth.DashboardUserAuth.enforceMerchantCityAccessForUser"
                   ~* operatorArg
-                  ~* vE ("a" <> show paramsNumber)
-                  ~* vE ("a" <> show (paramsNumber - 1))
+                  ~* merchantArg
+                  ~* cityArg
               emitEnforce = hasOperatorArg
               bodyStmts = [enforceExp | emitEnforce] <> [auditExp | emitAudit] <> [callExp]
               bodyExp
