@@ -137,7 +137,18 @@ makeTypeQualified defaultTypeImport moduleName excludedList dList defaultImportM
       | '.' `elem` word || ',' `elem` word = word
       | isJust moduleName && isJust excludedList && word `elem` fromJust excludedList = maybe "" (++ ("." ++ fromJust moduleName ++ ".")) defaultImportModule ++ word
       | isJust dList && L.elem word (fromJust dList) = maybe "" (++ ("." ++ word ++ ".")) defaultImportModule ++ word
-      | otherwise = maybe (if word `elem` ["", ")", "(", " ", "[", "]", "e", "s", "'"] then word else error ("\"" ++ word ++ "\" type not determined")) (\x -> x <> "." <> word) (getQualifiedImport word)
+      | otherwise = maybe (if word `elem` ["", ")", "(", " ", "[", "]", "e", "s", "'"] then word else error errMessage) (\x -> x <> "." <> word) (getQualifiedImport word)
+      where
+        errMessage =
+          "type not determined: "
+            ++ show word
+            ++ " in "
+            ++ show str'
+            ++ " (module "
+            ++ fromMaybe "<unknown>" moduleName
+            ++ ", default import "
+            ++ fromMaybe "<none>" defaultImportModule
+            ++ ")"
 
 figureOutImports :: [String] -> [String]
 figureOutImports fieldTypes =
@@ -245,6 +256,25 @@ haskellModuleNameFromFilePath folderPath =
     drop (maybe 0 succ ((L.elemIndex "src" pathArray) <|> (L.elemIndex "src-read-only" pathArray))) pathArray
   where
     pathArray = splitOn "/" folderPath
+
+-- | Directory of the hand-written DashboardAuth domain module for a generated
+-- servant directory. @API.Action.DashboardAuth.X@ under @src-read-only@ becomes
+-- @Domain.Action.DashboardAuth.X@ under @src@.
+dashboardAuthCustomHandlerDirectory :: FilePath -> String -> String -> FilePath
+dashboardAuthCustomHandlerDirectory servantDir servantPrefix domainPrefix =
+  intercalate "/" $ mapSuffix $ splitOn "/" servantDir
+  where
+    servantParts = splitOn "." servantPrefix
+    domainParts = splitOn "." domainPrefix
+    mapSuffix pathParts =
+      case splitAt (length pathParts - length servantParts) pathParts of
+        (parent, suffix) | suffix == servantParts ->
+          case splitAt (length parent - 1) parent of
+            (grand, ["src-read-only"]) -> grand ++ ["src"] ++ domainParts
+            _ -> parent ++ domainParts
+        _ ->
+          error $
+            "Servant output path " <> servantDir <> " does not end with module " <> servantPrefix
 
 fetchDhallConfig :: FilePath -> IO AppConfigs
 fetchDhallConfig filePath = do

@@ -11,7 +11,10 @@ import NammaDSL.Config (ApiKind (..))
 import NammaDSL.DSL.Parser.API (apiParser')
 import NammaDSL.DSL.Syntax.API (ApiRead (..))
 import NammaDSL.Generator.Haskell.ApiTypes (apiTypesUnits)
-import NammaDSL.Lib.Interpreter (flattenInfixChains, interpreter, interpreterRaw, separateBracedClauses)
+import NammaDSL.Generator.Haskell.Common (ApiSignatureUnit (..), ApiUnit (..), signatureTypeTH)
+import NammaDSL.Lib.Interpreter (flattenInfixChains, interpreter, interpreterRaw, pprint', separateBracedClauses)
+import NammaDSL.Lib.Types (runQ)
+import NammaDSL.Utils (dashboardAuthCustomHandlerDirectory)
 import Prelude
 
 -- storageYamlFilePath :: FilePath
@@ -80,6 +83,8 @@ main = do
   checkInfixChains
   checkMixedFixity
   checkArrowTuple
+  checkMaybeSignature
+  checkDashboardAuthCustomDir
   checkWhereIsNotAClause
   compareSingleEndpointPrint
 
@@ -178,6 +183,38 @@ checkMixedFixity = do
   let src = "(TokenAuth :> \"wmb\" :> Get '[JSON] R) :<|> ((TokenAuth :> \"wmb\" :> Post '[JSON] S) :<|> ((a -> b) :<|> (\"p\" :> (A :<|> B))))"
       want = "TokenAuth :> \"wmb\" :> Get '[JSON] R :<|> TokenAuth :> \"wmb\" :> Post '[JSON] S :<|> (a -> b) :<|> \"p\" :> (A :<|> B)"
   check "mixed :> :<|> ->" (flattenInfixChains src) want
+  where
+    check msg got want =
+      unless (got == want) $
+        fail (msg <> "\n got:  " <> got <> "\n want: " <> want)
+
+-- Maybe is an application. An atomic argument needs no parentheses; a
+-- compound argument does.
+checkMaybeSignature :: IO ()
+checkMaybeSignature = do
+  check "atomic Maybe has no parens" (printed queryInt) "Kernel.Prelude.Maybe Kernel.Prelude.Int"
+  check "compound Maybe keeps parens" (printed headerId) "Kernel.Prelude.Maybe (Kernel.Types.Id.Id Domain.Types.Person.Person)"
+  check "mandatory query is not Maybe" (printed mandatoryInt) "Kernel.Prelude.Int"
+  where
+    printed = pprint' . runQ () . signatureTypeTH
+    queryInt = ApiSignatureUnit (QueryParamUnit "limit") "Kernel.Prelude.Int"
+    headerId = ApiSignatureUnit (HeaderUnit "h") "Kernel.Types.Id.Id Domain.Types.Person.Person"
+    mandatoryInt = ApiSignatureUnit (MandatoryQueryParamUnit "limit") "Kernel.Prelude.Int"
+    check msg got want =
+      unless (got == want) $
+        fail (msg <> "\n got:  " <> got <> "\n want: " <> want)
+
+-- src-read-only/API/Action/DashboardAuth/X becomes src/Domain/Action/DashboardAuth/X.
+checkDashboardAuthCustomDir :: IO ()
+checkDashboardAuthCustomDir =
+  check
+    "dashboard auth domain dir"
+    ( dashboardAuthCustomHandlerDirectory
+        "/repo/Backend/app/Main/src-read-only/API/Action/DashboardAuth/Management"
+        "API.Action.DashboardAuth.Management"
+        "Domain.Action.DashboardAuth.Management"
+    )
+    "/repo/Backend/app/Main/src/Domain/Action/DashboardAuth/Management"
   where
     check msg got want =
       unless (got == want) $

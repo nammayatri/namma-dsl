@@ -171,10 +171,10 @@ handlerFunctionDef generationType apiRead apiT = do
   let moduleName' = input ^. moduleName
   let functionName = handlerFunctionText apiT
       signatureUnits = mkApiSignatureUnits apiT
-      allTypes = map apiSignatureType signatureUnits
+      allTypes = signatureTypesTH signatureUnits
       apiUnits = map apiSignatureUnit signatureUnits
-      showType = cT . T.unpack <$> filter (/= T.empty) (init allTypes)
-      handlerTypes = apiAuthTypeMapperServant False generationType apiT <> showType <> [cT "Environment.FlowHandler" ~~ cT (T.unpack $ last allTypes)]
+      showType = init allTypes
+      handlerTypes = apiAuthTypeMapperServant False generationType apiT <> showType <> [cT "Environment.FlowHandler" ~~ last allTypes]
   TH.decsW $ do
     TH.sigDW (TH.mkNameT functionName) $ do
       TH.forallT [] [] $

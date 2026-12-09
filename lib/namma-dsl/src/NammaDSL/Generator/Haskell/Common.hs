@@ -322,8 +322,35 @@ generateAPIType' isHelperApi generationType apiRead = do
 
 data ApiSignatureUnit = ApiSignatureUnit
   { apiSignatureUnit :: ApiUnit,
+    -- Type from the spec. Maybe is not stored here: QueryParamUnit and
+    -- HeaderUnit add it in signatureTypeText and signatureTypeTH.
     apiSignatureType :: Text
   }
+
+-- Optional query and every header are Maybe. The other units use the stored type as it is.
+wrapsMaybe :: ApiUnit -> Bool
+wrapsMaybe (QueryParamUnit _) = True
+wrapsMaybe (HeaderUnit _) = True
+wrapsMaybe _ = False
+
+-- Text form for import discovery and error messages. The parentheses keep the
+-- inner type a separate token for figureOutImports. Printed signatures use signatureTypeTH.
+signatureTypeText :: ApiSignatureUnit -> Text
+signatureTypeText (ApiSignatureUnit unit ty) =
+  if wrapsMaybe unit then "Kernel.Prelude.Maybe (" <> ty <> ")" else ty
+
+-- TH form of a handler argument. Maybe is a real application, so an atomic
+-- argument is printed bare and a compound one keeps its parentheses.
+signatureTypeTH :: ApiSignatureUnit -> Q r TH.Type
+signatureTypeTH (ApiSignatureUnit unit ty)
+  | wrapsMaybe unit = _Maybe ~~ textToType ty
+  | otherwise = cT $ T.unpack ty
+
+-- Parameter types, then the result. Empty parameter types are dropped.
+signatureTypesTH :: [ApiSignatureUnit] -> [Q r TH.Type]
+signatureTypesTH units =
+  (signatureTypeTH <$> filter (not . T.null . apiSignatureType) (init units))
+    ++ [signatureTypeTH (last units)]
 
 data ApiUnit
   = HeaderUnit Text
@@ -355,7 +382,7 @@ mkApiSignatureUnitsHelper = withHelperApi mkApiSignatureUnits
 mkApiSignatureUnits :: ApiTT -> [ApiSignatureUnit]
 mkApiSignatureUnits input = do
   let urlTypeText = map urlToText (_urlParts input)
-      headerTypeText = map (\(Header name ty) -> ApiSignatureUnit (HeaderUnit name) (headerTypeConversion ty)) (_header input)
+      headerTypeText = map (\(Header name ty) -> ApiSignatureUnit (HeaderUnit name) ty) (_header input)
       reqTypeText = reqTypeToText <$> input ^. apiReqType
       resTypeText = respTypeToText (input ^. apiResType) (_responseHeader input)
       multipartTypeText = multipartTypeToText <$> _apiMultipartType input
@@ -368,10 +395,11 @@ mkApiSignatureUnits input = do
   where
     urlToText :: UrlParts -> Maybe ApiSignatureUnit
     urlToText (Capture name ty) = Just $ ApiSignatureUnit (CaptureUnit name) ty
-    urlToText (QueryParam name ty isMandatory) = do
-      if isMandatory
-        then Just $ ApiSignatureUnit (MandatoryQueryParamUnit name) ty
-        else Just $ ApiSignatureUnit (QueryParamUnit name) $ "Kernel.Prelude.Maybe (" <> ty <> ")"
+    urlToText (QueryParam name ty isMandatory) =
+      Just $
+        ApiSignatureUnit
+          (if isMandatory then MandatoryQueryParamUnit name else QueryParamUnit name)
+          ty
     urlToText _ = Nothing
 
     multipartTypeToText :: ApiMultipart -> ApiSignatureUnit
@@ -386,20 +414,17 @@ mkApiSignatureUnits input = do
       ApiSignatureUnit ResponseUnit $
         T.pack $ "(" <> responseHeadersTypeStr responseHeaders (_apiResTypeName apiRes) <> ")"
 
-    headerTypeConversion :: Text -> Text
-    headerTypeConversion tc = "Kernel.Prelude.Maybe (" <> tc <> ")"
-
 handlerSignatureHelper :: ApiTT -> [Text]
 handlerSignatureHelper = withHelperApi handlerSignature
 
 handlerSignature :: ApiTT -> [Text]
-handlerSignature = fmap apiSignatureType . mkApiSignatureUnits
+handlerSignature = fmap signatureTypeText . mkApiSignatureUnits
 
 handlerSignatureClientHelper :: ApiTT -> [Q r TH.Type]
 handlerSignatureClientHelper = fmap apiSignatureTypeClient . mkApiSignatureUnitsHelper
   where
     apiSignatureTypeClient (ApiSignatureUnit MultipartUnit ty) = tupleT 2 ~~ cT "Data.ByteString.Lazy.ByteString" ~~ cT (T.unpack ty)
-    apiSignatureTypeClient apiSignatureUnit = cT . T.unpack $ apiSignatureType apiSignatureUnit
+    apiSignatureTypeClient unit = signatureTypeTH unit
 
 -- Last one is response, so no need to generate param
 generateParamsPat :: [ApiUnit] -> [Q r TH.Pat]
@@ -477,13 +502,15 @@ hasActorInfo DASHBOARD False apiT = case apiT ^. apiHelperApi of
 -- Guards:
 --   * UI — only @actorInfo: auth@ (TokenAuth)
 --   * Dashboard — only a param on helperApi / helperApiExtra (name may vary)
--- Int is paramsNumber used for numbered aN bindings in Servant.hs.
-resolveActorInfoWrapper :: ApiKind -> Bool -> ApiTT -> Int -> Maybe (Q r TH.Exp -> Q r TH.Exp)
-resolveActorInfoWrapper UI _isDashboardAuth apiT paramsNumber =
+-- The last argument is the binding the wrapper reads. UI passes the auth
+-- tuple (`auth`). Dashboard passes the verified operator (`dashboardUser`).
+-- A helper `actorInfo` param is read by its spec name.
+resolveActorInfoWrapper :: ApiKind -> Bool -> ApiTT -> String -> Maybe (Q r TH.Exp -> Q r TH.Exp)
+resolveActorInfoWrapper UI _isDashboardAuth apiT varName =
   case apiT ^. actorInfo of
-    Nothing -> Just $ mkAuthActorInfoWrapper apiT paramsNumber -- unification: use actorInfo in each UI api
+    Nothing -> Just $ mkAuthActorInfoWrapper apiT varName -- unification: use actorInfo in each UI api
     Just _other -> error $ "actorInfo for UI API is derived from auth token: " <> T.unpack (handlerFunctionText apiT)
-resolveActorInfoWrapper DASHBOARD False apiT _paramsNumber =
+resolveActorInfoWrapper DASHBOARD False apiT _varName =
   case apiT ^. actorInfo of
     Just _ ->
       error $
@@ -495,29 +522,27 @@ resolveActorInfoWrapper DASHBOARD False apiT _paramsNumber =
       Just helperTT ->
         let helperApi' = helperTT ^. getHelperAPI
          in (helperApi' ^. actorInfo) <&> \paramName -> mkParamActorInfoWrapper helperApi' paramName
-resolveActorInfoWrapper DASHBOARD True apiT paramsNumber =
-  let operatorArgIndex = paramsNumber - 2
-      varName = "a" <> show operatorArgIndex
-   in Just $ -- unification: use actorInfo in each direct dashboard api
-        if apiHasOperatorArg apiT
-          then (\action -> vE "Tools.ActorInfo.withDashboardUserActorInfo" ~* vE varName ~$ action)
-          else (\action -> vE "Tools.ActorInfo.withRequestIdActorInfo" ~$ action)
+resolveActorInfoWrapper DASHBOARD True apiT varName =
+  Just $ -- unification: use actorInfo in each direct dashboard api
+    if apiHasOperatorArg apiT
+      then (\action -> vE "Tools.ActorInfo.withDashboardUserActorInfo" ~* vE varName ~$ action)
+      else (\action -> vE "Tools.ActorInfo.withRequestIdActorInfo" ~$ action)
 
-applyActorInfoWrapper :: ApiKind -> Bool -> ApiTT -> Int -> Q r TH.Exp -> Q r TH.Exp
-applyActorInfoWrapper apiKind isDashboardAuth apiT paramsNumber action =
-  case resolveActorInfoWrapper apiKind isDashboardAuth apiT paramsNumber of
+applyActorInfoWrapper :: ApiKind -> Bool -> ApiTT -> String -> Q r TH.Exp -> Q r TH.Exp
+applyActorInfoWrapper apiKind isDashboardAuth apiT varName action =
+  case resolveActorInfoWrapper apiKind isDashboardAuth apiT varName of
     Nothing -> action
     Just wrap -> wrap action
 
-mkAuthActorInfoWrapper :: ApiTT -> Int -> Q r TH.Exp -> Q r TH.Exp
-mkAuthActorInfoWrapper apiT paramsNumber action =
+mkAuthActorInfoWrapper :: ApiTT -> String -> Q r TH.Exp -> Q r TH.Exp
+mkAuthActorInfoWrapper apiT varName action =
   case apiT ^. authType of
     Just (TokenAuth _) ->
-      let personExp = vE "Control.Lens.view" ~* vE "Control.Lens._1" ~* vE ("a" <> show paramsNumber)
+      let personExp = vE "Control.Lens.view" ~* vE "Control.Lens._1" ~* vE varName
        in vE "Tools.ActorInfo.withPersonIdActorInfo" ~* personExp ~$ action
     Just NoAuth -> vE "Tools.ActorInfo.withRequestIdActorInfo" ~$ action
     Nothing ->
-      let personExp = vE "Control.Lens.view" ~* vE "Control.Lens._1" ~* vE ("a" <> show paramsNumber)
+      let personExp = vE "Control.Lens.view" ~* vE "Control.Lens._1" ~* vE varName
        in vE "Tools.ActorInfo.withPersonIdActorInfo" ~* personExp ~$ action
     _ -> error $ "Only TokenAuth or NoAuth supported for UI API: " <> T.unpack (handlerFunctionText apiT)
 
@@ -533,22 +558,22 @@ mkParamActorInfoWrapper helperApi' paramName action =
           <> T.unpack (handlerFunctionText helperApi')
           <> " signature units: "
           <> show (apiUnitToText . apiSignatureUnit <$> inputUnits)
-    Just (idx, isOptional) ->
-      let varName = "a" <> show (length inputUnits - idx)
+    Just (unit, isOptional) ->
+      let varName = unitName unit
           personExp = mkPersonIdExp isOptional varName
           wrapperFun = dashboardActorInfoWrapperFun isOptional
        in vE wrapperFun ~* personExp ~$ action
   where
     inputUnits = init $ mkApiSignatureUnits helperApi'
 
-findActorInfoParamUnit :: [ApiSignatureUnit] -> Text -> Maybe (Int, Bool)
+findActorInfoParamUnit :: [ApiSignatureUnit] -> Text -> Maybe (ApiSignatureUnit, Bool)
 findActorInfoParamUnit units paramName =
   listToMaybe $
-    flip mapMaybe (zip [0 ..] units) $ \(idx, unit) ->
+    flip mapMaybe units $ \unit ->
       case apiSignatureUnit unit of
-        CaptureUnit name | name == paramName -> Just (idx, False)
-        MandatoryQueryParamUnit name | name == paramName -> Just (idx, False)
-        QueryParamUnit name | name == paramName -> Just (idx, True)
+        CaptureUnit name | name == paramName -> Just (unit, False)
+        MandatoryQueryParamUnit name | name == paramName -> Just (unit, False)
+        QueryParamUnit name | name == paramName -> Just (unit, True)
         _ -> Nothing
 
 mkPersonIdExp :: Bool -> String -> Q r TH.Exp

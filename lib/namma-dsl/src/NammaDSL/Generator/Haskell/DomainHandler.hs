@@ -1,4 +1,4 @@
-module NammaDSL.Generator.Haskell.DomainHandler (mkCodeBodyDomainHandler, generateDomainHandler) where
+module NammaDSL.Generator.Haskell.DomainHandler (mkCodeBodyDomainHandler, generateDomainHandler, mkDashboardAuthCustomHandlerCode, generateDashboardAuthCustomHandler) where
 
 import Control.Lens ((^.))
 import Control.Monad (forM_)
@@ -11,6 +11,7 @@ import qualified Data.Text as T
 import NammaDSL.Config (ApiKind (..), DefaultImports (..), GenerationType (DOMAIN_HANDLER))
 import NammaDSL.DSL.Syntax.API
 import NammaDSL.Generator.Haskell.Common
+import NammaDSL.Generator.Haskell.Servant (appServerCustomHandlerModulePrefix)
 import NammaDSL.GeneratorCore
 import NammaDSL.Lib hiding (Q, Writer)
 import qualified NammaDSL.Lib.TH as TH
@@ -19,8 +20,6 @@ import NammaDSL.Utils (removeUnusedQualifiedImports)
 import Prelude
 
 type Writer w = TH.Writer Apis w
-
-type Q w = TH.Q Apis w
 
 generateDomainHandler :: DefaultImports -> ApiRead -> Apis -> Code
 generateDomainHandler (DefaultImports qualifiedImp simpleImp _packageImports _) apiRead input =
@@ -89,10 +88,10 @@ generateHandlerFunction apiKind apiT = decsW $ do
       signatureUnits = case apiKind of
         DASHBOARD -> mkApiSignatureUnitsHelper apiT
         UI -> mkApiSignatureUnits apiT
-      allTypes = map apiSignatureType signatureUnits
+      allTypes = signatureTypesTH signatureUnits
       apiUnits = map apiSignatureUnit signatureUnits
-      showType = cT . T.unpack <$> filter (/= T.empty) (init allTypes)
-      handlerTypes = authToType <> showType <> [cT "Environment.Flow" ~~ cT (T.unpack $ last allTypes)]
+      showType = init allTypes
+      handlerTypes = authToType <> showType <> [cT "Environment.Flow" ~~ last allTypes]
   TH.sigDW (mkNameT functionName) $ do
     TH.forallT [] [] $
       TH.appendInfixT "->" $ NE.fromList handlerTypes
@@ -113,8 +112,82 @@ generateHandlerFunction apiKind apiT = decsW $ do
                 TH.noBindSW $ vE "Kernel.Utils.Validation.runRequestValidation" ~* vE (T.unpack validationFunc) ~* reqParam
               noBindSW $ appendE $ vE "error" NE.:| strE "Logic yet to be decided" : generateParamsExp apiUnits -- just for avoid unused vars error
 
-_ShortId :: Q TH.Type
-_ShortId = cT "Kernel.Types.Id.ShortId"
+-- | Full module of stubs for @appServerHandler: custom@ endpoints.
+-- The signature matches the DashboardAuth wrapper: merchant, city, the
+-- verified operator when the route has one, then the public spec parameters.
+-- The result is 'Environment.Flow', not 'FlowHandler'.
+generateDashboardAuthCustomHandler :: DefaultImports -> ApiRead -> Apis -> Code
+generateDashboardAuthCustomHandler (DefaultImports qualifiedImp simpleImp _packageImports _) apiRead input =
+  generateCode generatorInput
+  where
+    generationType = DOMAIN_HANDLER
+    codeBody' = generateCodeBody mkDashboardAuthCustomBody input
+    modulePrefix = appServerCustomHandlerModulePrefix apiRead ++ "."
+    packageOverride :: [String] -> [String]
+    packageOverride = checkForPackageOverrides generationType (apiPackageMapping apiRead) (input ^. importPackageOverrides)
 
-_Merchant :: Q TH.Type
-_Merchant = cT "Domain.Types.Merchant.Merchant"
+    generatorInput :: GeneratorInput
+    generatorInput =
+      GeneratorInput
+        { _ghcOptions = ["-Wwarn=unused-imports"],
+          _extensions = [],
+          _moduleNm = modulePrefix <> T.unpack (_moduleName input),
+          _moduleExports = Just $ T.unpack . handlerFunctionText <$> input ^. apis,
+          _simpleImports = packageOverride simpleImp,
+          _qualifiedImports = packageOverride $ removeUnusedQualifiedImports codeBody' allQualifiedImports,
+          _packageImports,
+          _codeBody = codeBody'
+        }
+
+    allQualifiedImports :: [String]
+    allQualifiedImports =
+      nub $
+        (T.unpack <$> _imports input)
+          <> qualifiedImp
+          <> ["Tools.Auth.DashboardUserAuth" | any apiHasOperatorArg (input ^. apis)]
+
+-- | Function text only, for appending onto a module that already exists.
+mkDashboardAuthCustomHandlerCode :: Apis -> Maybe String
+mkDashboardAuthCustomHandlerCode input =
+  interpreter input $
+    forM_ (_apis input) generateDashboardAuthCustomStub
+
+mkDashboardAuthCustomBody :: ApisM ()
+mkDashboardAuthCustomBody = do
+  input <- ask
+  tellM . fromMaybe mempty $
+    mkDashboardAuthCustomHandlerCode input
+
+generateDashboardAuthCustomStub :: ApiTT -> Writer CodeUnit
+generateDashboardAuthCustomStub apiT = decsW $ do
+  let functionName = handlerFunctionText apiT
+      units = mkApiSignatureUnits apiT
+      (paramUnits, responseUnit) = case reverse units of
+        response : reversedParams -> (reverse reversedParams, response)
+        [] -> error $ "Endpoint " <> T.unpack functionName <> " has no signature units"
+      typedParamUnits = filter (not . T.null . apiSignatureType) paramUnits
+      paramTypes = signatureTypeTH <$> typedParamUnits
+      resultType = cT "Environment.Flow" ~~ signatureTypeTH responseUnit
+      hasOperator = apiHasOperatorArg apiT
+      operatorType = [cT "Tools.Auth.DashboardUserAuth.DashboardUser" | hasOperator]
+      handlerTypes =
+        [_ShortId ~~ _Merchant, cT "Kernel.Types.Beckn.Context.City"]
+          <> operatorType
+          <> paramTypes
+          <> [resultType]
+      -- Spec names stay bare and are passed to error, same as a dashboard stub.
+      -- The fixed prefix is unused in the stub, so it is underscored.
+      specNames = apiUnitToText . apiSignatureUnit <$> typedParamUnits
+      pats =
+        vP
+          <$> "_merchantShortId" :
+        "_opCity" :
+        (["_dashboardUser" | hasOperator] ++ specNames)
+  TH.sigDW (mkNameT functionName) $ do
+    TH.forallT [] [] $
+      TH.appendInfixT "->" $ NE.fromList handlerTypes
+  TH.funDW (mkNameT functionName) $
+    TH.clauseW pats $
+      TH.normalB $
+        TH.doEW $
+          noBindSW $ appendE $ vE "error" NE.:| strE "Logic yet to be decided" : (vE <$> specNames)
