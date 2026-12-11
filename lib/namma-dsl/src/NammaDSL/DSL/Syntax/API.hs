@@ -96,7 +96,11 @@ data ApiTT = ApiTT
     -- endpoint carries no request body -- for request types with no HideSecrets
     -- instance, which the dashboards also logged without a body.
     _apiAuditRequestBody :: Bool,
-    _actorInfo :: Maybe Text
+    _actorInfo :: Maybe Text,
+    -- | @ownershipcheck: false@: the generated UI API type carries a
+    -- @NoOwnershipCheck@ marker, which switches the automatic ownership check
+    -- (IsOwner) off for requests to this route. Default true.
+    _apiOwnershipCheck :: Bool
   }
   deriving (Show)
 
