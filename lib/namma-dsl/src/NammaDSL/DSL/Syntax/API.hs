@@ -96,6 +96,9 @@ data ApiTT = ApiTT
     -- endpoint carries no request body -- for request types with no HideSecrets
     -- instance, which the dashboards also logged without a body.
     _apiAuditRequestBody :: Bool,
+    -- | @s2sAccessible: true@ emits the DashboardUserAuthS2S combinator (accepts a static
+    -- server-to-server api-key) instead of DashboardUserAuth. Defaults to False.
+    _s2sAccessible :: Bool,
     _actorInfo :: Maybe Text,
     -- | @ownershipcheck: false@: the generated UI API type carries a
     -- @NoOwnershipCheck@ marker, which switches the automatic ownership check

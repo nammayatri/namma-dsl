@@ -148,6 +148,7 @@ parseAllApis' = do
 
           auditRequestBody = preview (ix acc_auditRequestBody . _Bool) obj /= Just False
 
+          s2sAccessible = preview (ix acc_s2sAccessible . _Bool) obj == Just True
           ownershipCheck
             | apiKind /= UI && preview (ix acc_ownershipcheck . _Bool) obj == Just False =
               error "ownershipcheck: false is only supported for UI APIs"
@@ -180,7 +181,7 @@ parseAllApis' = do
           mbActorInfo = preview (ix acc_actorInfo . _String) obj
       let urlPartsExtra = extraQuery <> extraMQuery
           helperApiExtra = HelperApiTTExtra urlPartsExtra
-          singleApiRes = ApiTT allApiParts apiTp apiName auth headers multipart req res helperApi helperApiExtra apiKind moduleName requestValidation migrations responseHeaders appServerCustomHandler auditRequestBody mbActorInfo ownershipCheck
+          singleApiRes = ApiTT allApiParts apiTp apiName auth headers multipart req res helperApi helperApiExtra apiKind moduleName requestValidation migrations responseHeaders appServerCustomHandler auditRequestBody s2sAccessible mbActorInfo ownershipCheck
       case (isJust helperApi, not $ null urlPartsExtra) of
         (True, True) -> error "Only one of helperApi and helperApiExtra is supported"
         (False, True) -> do

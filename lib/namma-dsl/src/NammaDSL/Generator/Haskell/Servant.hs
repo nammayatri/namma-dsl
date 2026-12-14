@@ -439,13 +439,8 @@ generateAPIHandler apiRead = do
                   ~* operatorArg
                   ~* requestArgExp
               callExp = if isCustom then customCallExp else domainCallExp
-              -- Handler-entry merchant/city authorization (one-token-per-person):
-              -- the token no longer carries merchant/city, so every operator-scoped
-              -- dashboard route asserts the operator's access to the URL's merchant
-              -- and city here. Passes the verified operator plus the merchant and
-              -- city captures this handler already receives -- exactly like
-              -- auditDashboardAction. GET and POST alike (unlike audit, which is
-              -- POST-only).
+              -- Handler-entry merchant/city authorization: asserts the operator's access to the
+              -- URL's merchant/city (the token no longer carries them), for GET and POST alike.
               enforceExp =
                 vE "Tools.Auth.DashboardUserAuth.enforceMerchantCityAccessForUser"
                   ~* operatorArg
