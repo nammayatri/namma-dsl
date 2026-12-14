@@ -67,6 +67,7 @@ $( makeAccKeysTH
     helperApiPrefix
     appServerHandler
     auditRequestBody
+    ownershipcheck
     apiType
     migrate
     extraIndexes

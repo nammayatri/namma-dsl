@@ -30,7 +30,7 @@ import qualified Data.Text as T
 import qualified Data.Vector as V
 import qualified Data.Yaml as Yaml
 import NammaDSL.AccessorTH
-import NammaDSL.Config (ApiKind, ApiMigration (..))
+import NammaDSL.Config (ApiKind (..), ApiMigration (..))
 import NammaDSL.DSL.Syntax.API
 import NammaDSL.DSL.Syntax.Common
 import NammaDSL.Utils (valueToString)
@@ -148,6 +148,11 @@ parseAllApis' = do
 
           auditRequestBody = preview (ix acc_auditRequestBody . _Bool) obj /= Just False
 
+          ownershipCheck
+            | apiKind /= UI && preview (ix acc_ownershipcheck . _Bool) obj == Just False =
+              error "ownershipcheck: false is only supported for UI APIs"
+            | otherwise = preview (ix acc_ownershipcheck . _Bool) obj /= Just False
+
           helperApi =
             HelperApiTT
               <$> if isHelperApi
@@ -175,7 +180,7 @@ parseAllApis' = do
           mbActorInfo = preview (ix acc_actorInfo . _String) obj
       let urlPartsExtra = extraQuery <> extraMQuery
           helperApiExtra = HelperApiTTExtra urlPartsExtra
-          singleApiRes = ApiTT allApiParts apiTp apiName auth headers multipart req res helperApi helperApiExtra apiKind moduleName requestValidation migrations responseHeaders appServerCustomHandler auditRequestBody mbActorInfo
+          singleApiRes = ApiTT allApiParts apiTp apiName auth headers multipart req res helperApi helperApiExtra apiKind moduleName requestValidation migrations responseHeaders appServerCustomHandler auditRequestBody mbActorInfo ownershipCheck
       case (isJust helperApi, not $ null urlPartsExtra) of
         (True, True) -> error "Only one of helperApi and helperApiExtra is supported"
         (False, True) -> do

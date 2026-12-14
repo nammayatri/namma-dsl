@@ -208,6 +208,7 @@ apiTTToText apiRead generationType apiTT = do
 
   TH.appendInfixT ":>" . NE.fromList $
     maybeToList (addAuthToApi apiRead generationType apiTT)
+      <> [cT "Tools.NoOwnershipCheck.NoOwnershipCheck" | not (apiTT ^. apiOwnershipCheck)]
       <> urlPartsText
       <> headerText
       <> maybeToList apiMultipartText
