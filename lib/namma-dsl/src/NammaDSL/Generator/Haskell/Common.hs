@@ -185,7 +185,10 @@ addAuthToApi apiRead generationType apiTT = case _authType apiTT of
           let sn = fromMaybe (error "serverName should be provided for dashboard api") $ apiServerName apiRead'
           let (folderUserActionType, moduleUserActionType, endpointUserActionType) = either error id $ mkFullUserActionType apiRead' apiTT'
           let endpointId = intercalate "/" [folderUserActionType, moduleUserActionType, endpointUserActionType]
-          Just $ cT "DashboardUserAuth" ~~ cT' sn ~~ strT endpointId
+          -- s2sAccessible endpoints opt in to the server-to-server auth combinator
+          -- (accepts a static x-api-key); everything else keeps DashboardUserAuth.
+          let combinator = if apiTT' ^. s2sAccessible then "DashboardUserAuthS2S" else "DashboardUserAuth"
+          Just $ cT combinator ~~ cT' sn ~~ strT endpointId
         UI -> Nothing
       _ -> Nothing -- auth already added in common folder
 

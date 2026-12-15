@@ -67,6 +67,7 @@ $( makeAccKeysTH
     helperApiPrefix
     appServerHandler
     auditRequestBody
+    s2sAccessible
     ownershipcheck
     apiType
     migrate
