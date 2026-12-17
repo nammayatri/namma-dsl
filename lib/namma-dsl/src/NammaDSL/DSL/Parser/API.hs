@@ -31,6 +31,7 @@ import qualified Data.Vector as V
 import qualified Data.Yaml as Yaml
 import NammaDSL.AccessorTH
 import NammaDSL.Config (ApiKind (..), ApiMigration (..))
+import NammaDSL.DSL.Parser.Enum (readEnum)
 import NammaDSL.DSL.Syntax.API
 import NammaDSL.DSL.Syntax.Common
 import NammaDSL.Utils (valueToString)
@@ -480,7 +481,14 @@ typesToTypeObject (Just (Object obj)) =
 
     processType1 :: (Key, Value) -> TypeObject
     processType1 (typeName, typeDef) = do
-      let fieldsList = mkListFromSingleton typeDef
+      let rawFields = mkRawListFromSingleton typeDef
+          fieldsList =
+            [ (key, fieldText key value)
+              | (key, value) <- rawFields
+            ]
+          fieldText key value
+            | key == "enum" = readEnum value
+            | otherwise = extractString value
       let (fields, derivations, overrideDerives) = splitTypeAndDerivation fieldsList
       TypeObject (extractRecordType fieldsList) (toText typeName, (fields, derivations)) overrideDerives
 typesToTypeObject _ = error "Expecting Object in Types"
@@ -546,7 +554,13 @@ bodyTypes yml = (reached ownName (bodyWords acc_request ++ bodyWords acc_multipa
     typeDefs = maybe [] (map (first toText) . KM.toList) (yml ^? ix acc_types . _Object)
     typeNames = map fst typeDefs
     -- Type names appear in field types and in enum constructors ("Bus BusRideInfo | Car CarRideInfo").
-    typeWords tp = concat [fieldTypeParts word | (owner, typeDef) <- typeDefs, owner == tp, (_, value) <- mkRawListFromSingleton typeDef, word <- value ^.. _String <> value ^.. _Array . traverse . _String]
+    -- A list arm is a string, or a one-field object whose key is the constructor and whose value is the payload.
+    typeWords tp = concat [fieldTypeParts word | (owner, typeDef) <- typeDefs, owner == tp, (_, value) <- mkRawListFromSingleton typeDef, word <- valueTexts value]
+    valueTexts value =
+      value ^.. _String
+        <> value ^.. _Array . traverse . _String
+        <> [toText key | Object obj <- value ^.. _Array . traverse, (key, _) <- KM.toList obj]
+        <> [text | Object obj <- value ^.. _Array . traverse, (_, String text) <- KM.toList obj]
     moduleName = fromMaybe "" (yml ^? ix acc_module . _String)
     apis = [api | Object method <- yml ^.. ix acc_apis . _Array . traverse, Object api <- KM.elems method]
     helperApis = [api | obj <- apis, Object method <- obj ^.. ix acc_helperApi . _Array . traverse, Object api <- KM.elems method]

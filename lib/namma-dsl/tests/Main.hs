@@ -2,14 +2,20 @@ module Main where
 
 -- import NammaDSL.App
 -- import NammaDSL.DSL.Parser.Storage (SQL_MANIPULATION, sqlCleanedLineParser)
+import Control.Exception (ErrorCall (..), evaluate, try)
 import Control.Monad (unless)
+import Data.Aeson (Value (..))
+import Data.Aeson.Key (fromText)
+import qualified Data.Aeson.KeyMap as KM
 import Data.Default (def)
 import Data.List (isInfixOf, isPrefixOf)
 import Data.Maybe (fromMaybe)
 import qualified Data.Set as Set
 import qualified Data.Text as T
+import qualified Data.Vector as V
 import NammaDSL.Config (ApiKind (..))
 import NammaDSL.DSL.Parser.API (apiParser')
+import NammaDSL.DSL.Parser.Enum (readEnum)
 import NammaDSL.DSL.Parser.Pii (expandNotEncryptedField, isPiiFieldName, isPiiFieldNameWith, notEncryptedPlaintextWarning, plaintextPiiFields)
 import NammaDSL.DSL.Parser.Storage (LegacyPlainColumn (..), defaultEncryptedBeamTypes, defaultEncryptedFromTType, defaultEncryptedToTTypes, encryptExistingBeamError, legacyPlainColumn)
 import NammaDSL.DSL.Syntax.API (ApiRead (..))
@@ -97,6 +103,7 @@ main = do
   checkEncryptedColumnDefaults
   checkEncryptedUpdateSets
   checkEncryptExisting
+  checkReadEnum
 
 compareSingleEndpointPrint :: IO ()
 compareSingleEndpointPrint = do
@@ -361,6 +368,41 @@ checkEncryptExisting = do
     check msg got want =
       unless (got == want) $
         fail (msg <> "\n got:  " <> show got <> "\n want: " <> show want)
+
+checkReadEnum :: IO ()
+checkReadEnum = do
+  let joined = "SSNApprove, RC RCApproveDetails, UploadProfile (Id Image), SingleLineImage Text Int Int"
+      listed =
+        Array $
+          V.fromList
+            [ String "SSNApprove",
+              arm "RC" "RCApproveDetails",
+              arm "UploadProfile" "(Id Image)",
+              arm "SingleLineImage" "Text Int Int"
+            ]
+  check "a list flattens to the comma-separated string" (readEnum listed) joined
+  check "a string is unchanged" (readEnum (String joined)) joined
+  check "parentheses around Id pass" (readEnum (String "UploadProfile (Id Image)")) "UploadProfile (Id Image)"
+  check "parentheses around Maybe pass" (readEnum (String "Foo (Maybe (Id Image))")) "Foo (Maybe (Id Image))"
+  check "three plain fields pass" (readEnum (String "SingleLineImage Text Int Int")) "SingleLineImage Text Int Int"
+  check "a pipe-separated enum passes" (readEnum (String "A AType | B (Id Image)")) "A AType | B (Id Image)"
+  raises "UploadProfile Id Image" "(Id Image)"
+  raises "Foo Maybe Text" "(Maybe Text)"
+  raises "Names NonEmpty Text" "(NonEmpty Text)"
+  raises "Foo Maybe (Id Image)" "(Maybe (Id Image))"
+  raises "C Kernel.Types.Id.Id Image" "(Kernel.Types.Id.Id Image)"
+  where
+    arm name payload = Object (KM.singleton (fromText name) (String payload))
+    raises src needle = do
+      result <- try (evaluate (T.length (readEnum (String src))))
+      case result of
+        Left (ErrorCall msg) ->
+          unless (T.unpack needle `isInfixOf` msg) $
+            fail (T.unpack src <> "\n got:  " <> msg <> "\n want: " <> T.unpack needle)
+        Right _ -> fail (T.unpack src <> "\n expected an error containing " <> T.unpack needle)
+    check msg got want =
+      unless (got == want) $
+        fail (msg <> "\n got:  " <> T.unpack got <> "\n want: " <> T.unpack want)
 
 -- A tuple is not an operator, so its parentheses stay. The arrow chain on the
 -- right is infixr, so the nested pair goes.

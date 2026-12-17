@@ -66,12 +66,24 @@ This tutorial provides a comprehensive guide to understanding and working with t
       {field2}: {field2Type}
       derive: {Any extra derivation}
     ```
-    Enum types can be defined as:
+    Enum types can be defined as one line:
     ```
     {TypeName}:
       - enum: {enum1},{enum2}
       - derive: {Any extra derivation}
     ```
+    A constructor with a payload is `{Constructor} {Type}`. `(Id Image)` is one payload. `Id`, `Maybe` and `NonEmpty` at the top of a payload are written in parentheses, `UploadProfile (Id Image)`, because a space separates fields of the generated constructor. `Text Int Int` is three fields and stays without extra parentheses.
+    When the line would be longer than 300 characters, write one constructor per line. A shorter enum can stay on one line.
+    ```
+    {TypeName}:
+      - enum:
+          - {Constructor}
+          - {Constructor}: {Type}
+          - {Constructor}: {Type} {Type}
+          - UploadProfile: (Id Image)
+      - derive: {Any extra derivation}
+    ```
+    The list is read back into the same comma-separated string. A plain string still works.
     To make newtype or type instead of data use `recordType: NewType | Data (Default) | Type`
     ```
     {TypeName}:
@@ -997,7 +1009,7 @@ findOnlyQuery id createdAt requestId something = do
 - Beam tables are not created for this types.
 - `fromTType` must be mentioned for complex types excluding enums.
 - These are generally enums and small types which are used in the main Data type.
-- To make Enum use `enum` keyword.
+- To make Enum use `enum` keyword. An enum longer than 300 characters is a list, one constructor per line. `Id`, `Maybe` and `NonEmpty` in a payload are parenthesized (`UploadProfile: (Id Image)`). See the API `enum` section.
 - To derive use `derive` keyword. Most of the required deriving are already included but if any extra required user can add using it.
 - To override default derives use `derive'` keyword.
 - To make newtype or type instead of data use `recordType: NewType | Data (Default) | Type`
