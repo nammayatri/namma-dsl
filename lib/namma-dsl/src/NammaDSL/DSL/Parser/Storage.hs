@@ -42,6 +42,7 @@ import qualified Data.Yaml as Yaml
 import qualified Debug.Trace as DT
 import FlatParse.Basic
 import NammaDSL.AccessorTH
+import NammaDSL.DSL.Parser.Enum (readEnum)
 import NammaDSL.DSL.Parser.Pii (expandNotEncryptedField, notEncryptedPlaintextWarning)
 import NammaDSL.DSL.Syntax.Common
 import NammaDSL.DSL.Syntax.Storage
@@ -1213,11 +1214,22 @@ parseTypes = do
   modify $ \s -> s {tableDef = (tableDef s) {types = tps}}
   where
     extractFields :: KM.KeyMap Value -> [(String, String)]
-    extractFields = map (first toString) . KM.toList . fmap extractString
+    extractFields typeDef = map (\(fieldKey, fieldValue) -> (toString fieldKey, fieldString fieldKey fieldValue)) (KM.toList typeDef)
+
+    fieldString :: KM.Key -> Value -> String
+    fieldString fieldKey fieldValue
+      | toString fieldKey == "enum" = T.unpack (readEnum fieldValue)
+      | otherwise = extractString fieldValue
 
     extractString :: Value -> String
     extractString (String t) = T.unpack t
     extractString _ = error "Non-string type found in field definition"
+
+    extractSingleton :: Value -> [(String, String)]
+    extractSingleton (Object obj) = case KM.toList obj of
+      [(fieldKey, fieldValue)] -> [(toString fieldKey, fieldString fieldKey fieldValue)]
+      other -> error $ "Only one field in object expected: " <> show other
+    extractSingleton value = error $ "Object expected: " <> show value
 
     splitTypeAndDerivation :: [(String, String)] -> ([(FieldName, FieldType)], [InstanceToDerive], OverrideDefaultDerive)
     splitTypeAndDerivation fields = (bimap FieldName FieldType <$> filter (\(k, _) -> not $ k `elem` ["derive", "recordType", "derive'"]) fields, extractDerive fields, overrideDerives)
@@ -1244,7 +1256,7 @@ parseTypes = do
     processType (typeName, val) = do
       let extractedFields = case val of
             Object typeDef -> extractFields typeDef
-            Array arr -> concatMap mkList $ V.toList arr
+            Array arr -> concatMap extractSingleton (V.toList arr)
             _ -> error "Expected an object or array in type definition"
       let (fields, derivations, overrideDerives) = splitTypeAndDerivation extractedFields
       TypeObject (extractRecordType extractedFields) (TypeName $ toString typeName) fields derivations overrideDerives
