@@ -154,6 +154,22 @@ parseAllApis' = do
               error "ownershipcheck: false is only supported for UI APIs"
             | otherwise = preview (ix acc_ownershipcheck . _Bool) obj /= Just False
 
+          cloudIdentifier = do
+            ciObj <- preview (ix acc_cloudIdentifier . _Object) obj
+            let textOf key = preview (ix key . _String) ciObj
+                from' = fromMaybe (error "cloudIdentifier: from is required (body | query | header | path)") (textOf acc_from)
+                field' = fromMaybe (error "cloudIdentifier: field is required") (textOf acc_field)
+                resolve' = fromMaybe "taggedId" (textOf acc_resolve)
+            if not isWebhookApi
+              then error "cloudIdentifier is only supported on apiType: WEBHOOK endpoints"
+              else
+                if from' `notElem` ["body", "query", "header", "path"]
+                  then error $ "cloudIdentifier: unknown from: " <> T.unpack from' <> " (supported: body, query, header, path)"
+                  else
+                    if resolve' `notElem` ["taggedId", "taggedShortId"] && not ("lookup:" `T.isPrefixOf` resolve')
+                      then error $ "cloudIdentifier: unknown resolve: " <> T.unpack resolve' <> " (supported: taggedId, taggedShortId, lookup:<name>)"
+                      else pure (CloudIdentifier from' field' resolve')
+
           helperApi =
             HelperApiTT
               <$> if isHelperApi
@@ -181,7 +197,7 @@ parseAllApis' = do
           mbActorInfo = preview (ix acc_actorInfo . _String) obj
       let urlPartsExtra = extraQuery <> extraMQuery
           helperApiExtra = HelperApiTTExtra urlPartsExtra
-          singleApiRes = ApiTT allApiParts apiTp apiName auth headers multipart req res helperApi helperApiExtra apiKind moduleName requestValidation migrations responseHeaders appServerCustomHandler auditRequestBody s2sAccessible mbActorInfo ownershipCheck
+          singleApiRes = ApiTT allApiParts apiTp apiName auth headers multipart req res helperApi helperApiExtra apiKind moduleName requestValidation migrations responseHeaders appServerCustomHandler auditRequestBody s2sAccessible mbActorInfo ownershipCheck cloudIdentifier
       case (isJust helperApi, not $ null urlPartsExtra) of
         (True, True) -> error "Only one of helperApi and helperApiExtra is supported"
         (False, True) -> do

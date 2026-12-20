@@ -72,6 +72,18 @@ $(makeLenses ''ApiRes)
 
 data ApiParts = ApiTU ApiType [UrlParts] | HeaderT HeaderType | Auth (Maybe AuthType) | Req Text Text | Res Text Text | ModuleName Text deriving (Show)
 
+-- | @cloudIdentifier@ on a webhook endpoint: where the request carries the identifier of the
+-- thing it is about (@from@: body, query, header or path; @field@: the dotted body path, the
+-- parameter or header name, or the path segment index) and how that identifier names the cloud
+-- holding the thing (@resolve@: @taggedId@, or @lookup:<name>@ for a lookup the app registers).
+-- The webhook is then handled on that cloud, whichever cloud it arrived on.
+data CloudIdentifier = CloudIdentifier
+  { _cloudIdFrom :: Text,
+    _cloudIdField :: Text,
+    _cloudIdResolve :: Text
+  }
+  deriving (Show)
+
 data ApiTT = ApiTT
   { _urlParts :: [UrlParts],
     _apiType :: ApiType,
@@ -103,7 +115,8 @@ data ApiTT = ApiTT
     -- | @ownershipcheck: false@: the generated UI API type carries a
     -- @NoOwnershipCheck@ marker, which switches the automatic ownership check
     -- (IsOwner) off for requests to this route. Default true.
-    _apiOwnershipCheck :: Bool
+    _apiOwnershipCheck :: Bool,
+    _apiCloudIdentifier :: Maybe CloudIdentifier
   }
   deriving (Show)
 
