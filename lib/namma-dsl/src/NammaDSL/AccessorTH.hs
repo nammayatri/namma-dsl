@@ -69,6 +69,10 @@ $( makeAccKeysTH
     auditRequestBody
     s2sAccessible
     ownershipcheck
+    cloudIdentifier
+    from
+    field
+    resolve
     apiType
     migrate
     extraIndexes
