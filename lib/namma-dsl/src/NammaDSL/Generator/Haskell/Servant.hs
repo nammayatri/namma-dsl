@@ -6,7 +6,6 @@ import Control.Monad.Reader (ask)
 import Data.List (find, intercalate, nub, stripPrefix)
 import qualified Data.List.NonEmpty as NE
 import Data.Maybe (fromMaybe, isJust, maybeToList)
-import Data.String.Builder (literal)
 import Data.Text (Text)
 import qualified Data.Text as T
 import NammaDSL.Config (ApiKind (..), DefaultImports (..), GenerationType (SERVANT_API))
@@ -28,66 +27,11 @@ generateServantAPI (DefaultImports qualifiedImp simpleImp _packageImports _) api
   generateCode generatorInput
   where
     generationType = SERVANT_API
-    codeBody' = generateCodeBody (mkCodeBody apiRead) input <> cloudIdentifierRulesCode
+    codeBody' = generateCodeBody (mkCodeBody apiRead) input
 
     cloudIdentifierApis :: [(ApiTT, CloudIdentifier)]
     cloudIdentifierApis = [(apiT, ci) | apiT <- _apis input, Just ci <- [apiT ^. apiCloudIdentifier]]
 
-    -- The routes of this module's webhooks that name the cloud they belong to, relative to
-    -- where the module's API is mounted; the app lists them with its own routing table.
-    cloudIdentifierRulesCode :: Code
-    cloudIdentifierRulesCode
-      | null cloudIdentifierApis = mempty
-      | otherwise =
-        Code . literal . unlines $
-          [ "",
-            "webhookCloudRules :: [Utils.Common.CrossCloudProxy.WebhookCloudRule]",
-            "webhookCloudRules ="
-          ]
-            <> zipWith renderRule ("  [ " : repeat "    , ") (map (uncurry mkRule) cloudIdentifierApis)
-            <> ["  ]"]
-
-    renderRule :: String -> String -> String
-    renderRule lead rule = lead <> rule
-
-    mkRule :: ApiTT -> CloudIdentifier -> String
-    mkRule apiT ci =
-      "Utils.Common.CrossCloudProxy.WebhookCloudRule {webhookPath = "
-        <> show [pathPiece u | u <- apiT ^. urlParts, isPathPart u]
-        <> ", webhookIdSource = "
-        <> idSource (T.unpack (_cloudIdFrom ci)) (T.unpack (_cloudIdField ci))
-        <> ", webhookResolve = "
-        <> resolveOf (T.unpack (_cloudIdResolve ci))
-        <> "}"
-
-    isPathPart :: UrlParts -> Bool
-    isPathPart = \case
-      QueryParam {} -> False
-      _ -> True
-
-    pathPiece :: UrlParts -> Maybe String
-    pathPiece = \case
-      UnitPath t -> Just (T.unpack t)
-      _ -> Nothing
-
-    idSource :: String -> String -> String
-    idSource from' field' = case from' of
-      "body" -> "Utils.Common.CrossCloudProxy.FromBodyField " <> show (splitOn '.' field')
-      "query" -> "Utils.Common.CrossCloudProxy.FromQueryParam " <> show field'
-      "header" -> "Utils.Common.CrossCloudProxy.FromHeader " <> show field'
-      _ -> "Utils.Common.CrossCloudProxy.FromPathSegment " <> field'
-
-    resolveOf :: String -> String
-    resolveOf resolve' = case stripPrefix "lookup:" resolve' of
-      Just name -> "Utils.Common.CrossCloudProxy.LookupEntity " <> show name
-      Nothing
-        | resolve' == "taggedShortId" -> "Utils.Common.CrossCloudProxy.TaggedShortId"
-        | otherwise -> "Utils.Common.CrossCloudProxy.TaggedId"
-
-    splitOn :: Char -> String -> [String]
-    splitOn sep str = case break (== sep) str of
-      (piece, []) -> [piece]
-      (piece, _ : rest) -> piece : splitOn sep rest
     servantApiModulePrefix = apiServantImportPrefix apiRead ++ "."
     domainHandlerModulePrefix = apiDomainHandlerImportPrefix apiRead ++ "."
     packageOverride :: [String] -> [String]
@@ -227,7 +171,7 @@ generateServantAPI (DefaultImports qualifiedImp simpleImp _packageImports _) api
       let apiTypeName
             | apiReadKind apiRead == UI || appServerDashboardAuth apiRead = "API"
             | otherwise = apiTypesImportPrefix apiRead #. T.unpack moduleName' #. "API"
-      Just ([apiTypeName, "handler"] <> ["webhookCloudRules" | not (null cloudIdentifierApis)])
+      Just [apiTypeName, "handler"]
 
     multipartImports :: [String]
     multipartImports = do
