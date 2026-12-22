@@ -72,11 +72,13 @@ $(makeLenses ''ApiRes)
 
 data ApiParts = ApiTU ApiType [UrlParts] | HeaderT HeaderType | Auth (Maybe AuthType) | Req Text Text | Res Text Text | ModuleName Text deriving (Show)
 
--- | @cloudIdentifier@ on a webhook endpoint: where the request carries the identifier of the
--- thing it is about (@from@: body, query, header or path; @field@: the dotted body path, the
--- parameter or header name, or the path segment index) and how that identifier names the cloud
--- holding the thing (@resolve@: @taggedId@, or @lookup:<name>@ for a lookup the app registers).
--- The webhook is then handled on that cloud, whichever cloud it arrived on.
+-- | @cloudIdentifier@ on an endpoint of any method (@body@ is not available on GET): where the request carries the identifier of the
+-- thing it is about (@from@: body, query or header; @field@: the dotted body path or the
+-- parameter or header name) and how that names the cloud holding the thing (@resolve@:
+-- @tagged@ (any id of ours: the cloud digit is read whatever kind of id it is; also the default),
+-- @taggedId@, @taggedShortId@, @lookup:<name>@ for a lookup the app registers, or
+-- @cloud:AWS@ / @cloud:GCP@ / @cloud:NAMMA@ to always send the request to that cloud, with no
+-- identifier). The route type carries it, and the request is handled on that cloud.
 data CloudIdentifier = CloudIdentifier
   { _cloudIdFrom :: Text,
     _cloudIdField :: Text,

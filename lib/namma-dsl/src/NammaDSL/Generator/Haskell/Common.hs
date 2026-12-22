@@ -7,7 +7,7 @@ import Control.Lens ((^.))
 import Control.Monad.Reader (ask)
 import qualified Data.Char as Char
 import Data.Functor ((<&>))
-import Data.List.Extra (find, intercalate, nub, snoc)
+import Data.List.Extra (find, intercalate, nub, snoc, stripPrefix)
 import qualified Data.List.NonEmpty as NE
 import qualified Data.Map as M
 import Data.Maybe (catMaybes, fromMaybe, isJust, listToMaybe, mapMaybe, maybeToList)
@@ -212,12 +212,43 @@ apiTTToText apiRead generationType apiTT = do
   TH.appendInfixT ":>" . NE.fromList $
     maybeToList (addAuthToApi apiRead generationType apiTT)
       <> [cT "Tools.NoOwnershipCheck.NoOwnershipCheck" | not (apiTT ^. apiOwnershipCheck)]
+      <> maybeToList (cloudIdentifierToType <$> apiTT ^. apiCloudIdentifier)
       <> urlPartsText
       <> headerText
       <> maybeToList apiMultipartText
       <> maybeToList apiReqText
       <> [apiResText]
   where
+    cloudIdentifierToType :: CloudIdentifier -> Q r TH.Type
+    cloudIdentifierToType ci =
+      cT "Utils.Common.CrossCloudProxy.CloudIdentifier"
+        ~~ idFromType (T.unpack (_cloudIdFrom ci)) (T.unpack (_cloudIdField ci))
+        ~~ idResolveType (T.unpack (_cloudIdResolve ci))
+
+    cloudRoute :: String -> String
+    cloudRoute = ("Utils.Common.CrossCloudProxy." <>)
+
+    idFromType :: String -> String -> Q r TH.Type
+    idFromType from' field' = case from' of
+      "body" -> cT' (cloudRoute "IdInBody") ~~ cT ("'[" <> intercalate ", " (map show (splitDots field')) <> "]")
+      "query" -> cT' (cloudRoute "IdInQuery") ~~ strT field'
+      "header" -> cT' (cloudRoute "IdInHeader") ~~ strT field'
+      _ -> cT' (cloudRoute "IdNone")
+
+    idResolveType :: String -> Q r TH.Type
+    idResolveType resolve' = case (stripPrefix "lookup:" resolve', stripPrefix "cloud:" resolve') of
+      (Just name, _) -> cT' (cloudRoute "ResolveLookup") ~~ strT name
+      (_, Just cloud) -> cT' (cloudRoute "ResolveFixedCloud") ~~ strT cloud
+      _
+        | resolve' == "taggedShortId" -> cT' (cloudRoute "ResolveTaggedShortId")
+        | resolve' == "taggedId" -> cT' (cloudRoute "ResolveTaggedId")
+        | otherwise -> cT' (cloudRoute "ResolveTagged")
+
+    splitDots :: String -> [String]
+    splitDots str = case break (== '.') str of
+      (piece, []) -> [piece]
+      (piece, _ : rest) -> piece : splitDots rest
+
     urlPartToText :: UrlParts -> Q r TH.Type
     urlPartToText (UnitPath path) = strT (T.unpack path)
     urlPartToText (Capture path ty) = cT "Capture" ~~ strT (T.unpack path) ~~ textToType ty

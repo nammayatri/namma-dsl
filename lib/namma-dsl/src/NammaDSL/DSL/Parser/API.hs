@@ -157,17 +157,18 @@ parseAllApis' = do
           cloudIdentifier = do
             ciObj <- preview (ix acc_cloudIdentifier . _Object) obj
             let textOf key = preview (ix key . _String) ciObj
-                from' = fromMaybe (error "cloudIdentifier: from is required (body | query | header | path)") (textOf acc_from)
-                field' = fromMaybe (error "cloudIdentifier: field is required") (textOf acc_field)
-                resolve' = fromMaybe "taggedId" (textOf acc_resolve)
-            if not isWebhookApi
-              then error "cloudIdentifier is only supported on apiType: WEBHOOK endpoints"
+                resolve' = fromMaybe "tagged" (textOf acc_resolve)
+                isFixedCloud = "cloud:" `T.isPrefixOf` resolve'
+                from' = if isFixedCloud then fromMaybe "none" (textOf acc_from) else fromMaybe (error "cloudIdentifier: from is required (body | query | header)") (textOf acc_from)
+                field' = if isFixedCloud then fromMaybe "" (textOf acc_field) else fromMaybe (error "cloudIdentifier: field is required") (textOf acc_field)
+            if apiTp == GET && from' == "body"
+              then error "cloudIdentifier: a GET endpoint has no body, use from: query or header"
               else
-                if from' `notElem` ["body", "query", "header", "path"]
-                  then error $ "cloudIdentifier: unknown from: " <> T.unpack from' <> " (supported: body, query, header, path)"
+                if from' `notElem` ["body", "query", "header", "none"]
+                  then error $ "cloudIdentifier: unknown from: " <> T.unpack from' <> " (supported: body, query, header)"
                   else
-                    if resolve' `notElem` ["taggedId", "taggedShortId"] && not ("lookup:" `T.isPrefixOf` resolve')
-                      then error $ "cloudIdentifier: unknown resolve: " <> T.unpack resolve' <> " (supported: taggedId, taggedShortId, lookup:<name>)"
+                    if resolve' `notElem` ["tagged", "taggedId", "taggedShortId"] && not ("lookup:" `T.isPrefixOf` resolve') && not (isFixedCloud && T.drop 6 resolve' `elem` ["AWS", "GCP", "NAMMA"])
+                      then error $ "cloudIdentifier: unknown resolve: " <> T.unpack resolve' <> " (supported: tagged, taggedId, taggedShortId, lookup:<name>, cloud:AWS | cloud:GCP | cloud:NAMMA)"
                       else pure (CloudIdentifier from' field' resolve')
 
           helperApi =
