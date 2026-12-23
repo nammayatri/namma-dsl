@@ -68,7 +68,10 @@ data StorageConfig = StorageConfig
   { _sqlTypeMapper :: [(String, String)],
     _extraDefaultFields :: [(String, String)],
     _defaultCachedQueryKeyPrefix :: String,
-    _cacheFlowType :: Maybe String
+    _cacheFlowType :: Maybe String,
+    -- Names added to the PII floor in 'NammaDSL.DSL.Parser.Pii'. They cannot
+    -- replace or remove that floor; an empty list adds nothing.
+    _extraPiiFieldNames :: [String]
   }
   deriving (Generic, Show, FromDhall)
 

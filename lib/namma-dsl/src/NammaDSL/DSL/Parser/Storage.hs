@@ -8,18 +8,18 @@
 {-# OPTIONS_GHC -Wno-unused-top-binds #-}
 {-# OPTIONS_GHC -Wwarn=x-partial #-}
 
-module NammaDSL.DSL.Parser.Storage (storageParser, getOldSqlFile, debugParser, runAnyParser, sqlCleanedLineParser, SQL_MANIPULATION) where
+module NammaDSL.DSL.Parser.Storage (storageParser, getOldSqlFile, debugParser, runAnyParser, sqlCleanedLineParser, SQL_MANIPULATION, defaultEncryptedBeamTypes, defaultEncryptedFromTType, defaultEncryptedToTTypes, LegacyPlainColumn (..), legacyPlainColumn, encryptExistingBeamError) where
 
 import Control.Lens.Combinators
 import Control.Lens.Operators
 import Control.Monad (forM, unless, when)
+import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.RWS.Lazy
 import Data.Aeson
 import Data.Aeson.Key (fromString, toString)
 import qualified Data.Aeson.KeyMap as KM
 import Data.Aeson.Lens (key, _Array, _Object, _Value)
 import Data.Bifunctor
-import Data.Bool (bool)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.UTF8 as BSU
 import Data.Char (toUpper)
@@ -42,11 +42,13 @@ import qualified Data.Yaml as Yaml
 import qualified Debug.Trace as DT
 import FlatParse.Basic
 import NammaDSL.AccessorTH
+import NammaDSL.DSL.Parser.Pii (expandNotEncryptedField, notEncryptedPlaintextWarning)
 import NammaDSL.DSL.Syntax.Common
 import NammaDSL.DSL.Syntax.Storage
 import NammaDSL.Utils hiding (typeDelimiter)
 import Safe (headMay)
 import System.Directory (doesFileExist)
+import System.IO (hPutStrLn, stderr)
 import Text.Casing (quietSnake)
 import qualified Text.Parsec as PS
 import qualified Text.Parsec.String as PS
@@ -191,9 +193,15 @@ parseFields = do
       fields = (++) <$> unfilteredFields <*> (getNotPresentDefaultFields <$> unfilteredFields)
       getFieldDef field = do
         let fieldName = fst field
-            (haskellType, optionalRelation) = break (== '|') $ snd field
+            (haskellTypeRaw, optionalRelation) = break (== '|') $ snd field
+            (haskellType, markedPlain) = first T.unpack (expandNotEncryptedField (T.pack haskellTypeRaw))
             fieldKey = fromString fieldName
             parseFromTType = obj ^? ix acc_fromTType . _Object . ix fieldKey . _String . to (makeTF impObj)
+        when markedPlain $
+          liftIO $
+            hPutStrLn stderr $
+              T.unpack $
+                notEncryptedPlaintextWarning (T.pack moduleName) (T.pack fieldName)
         getbeamFields <- makeBeamFields fieldName haskellType
         let typeQualifiedHaskellType = makeTypeQualified defaultTypeImportMap (Just moduleName) excludedList (Just dataList) (Just defaultImportModule) impObj haskellType
             fieldRelationAndModule =
@@ -201,7 +209,7 @@ parseFields = do
                 then Nothing
                 else getFieldRelationAndHaskellType $ typeQualifiedHaskellType <> optionalRelation
             isEncryptedHashedField = "EncryptedHashedField" `T.isInfixOf` (T.pack haskellType)
-            getDefaultFromTTypeForEncryptedField fn = pure $ makeTF impObj ("EncryptedHashed (Encrypted " <> fn <> "Encrypted) " <> fn <> "Hash|E")
+            getDefaultFromTTypeForEncryptedField fn = pure $ makeTF impObj (defaultEncryptedFromTType haskellType fn)
         pure $
           FieldDef
             { fieldName = fieldName,
@@ -215,10 +223,65 @@ parseFields = do
   case mapM getFieldDef <$> fields of
     Just fM -> do
       f <- fM
-      let containsEncryptedField = any isEncrypted f
-      modify $ \s -> s {tableDef = (tableDef s) {fields = f, containsEncryptedField = containsEncryptedField}}
+      let encryptExistingNames = parseEncryptExisting obj
+      f' <- addLegacyPlainFields obj encryptExistingNames f
+      let containsEncryptedField = any isEncrypted f'
+      modify $ \s -> s {tableDef = (tableDef s) {fields = f', containsEncryptedField = containsEncryptedField, encryptExisting = encryptExistingNames}}
     Nothing -> throwError $ InternalError "Error Parsing Fields"
   modifyWithIdRelationalFields
+
+parseEncryptExisting :: Object -> [String]
+parseEncryptExisting obj =
+  case obj ^? ix acc_encryptExisting of
+    Nothing -> []
+    Just (Array arr) -> map valueToString (V.toList arr)
+    Just _ -> error "encryptExisting must be a list of field names"
+
+-- | For each encryptExisting name, keep the encrypted field and insert nameDec
+-- after it. The Dec beam column uses the old name. A beamFields entry for the
+-- same name is an error: the list is the only description of those columns.
+addLegacyPlainFields :: Object -> [String] -> [FieldDef] -> StorageParserM [FieldDef]
+addLegacyPlainFields obj names defs = foldlM insertDec defs (L.nub names)
+  where
+    insertDec acc name = do
+      let hasBeam =
+            has (ix acc_beamFields . _Object . ix (fromString name)) obj
+              || has (ix acc_beamFields . _Object . ix (fromString (name <> "Dec"))) obj
+      case encryptExistingBeamError name hasBeam of
+        Just msg -> error msg
+        Nothing -> pure ()
+      source <- case find (\candidate -> fieldName candidate == name) acc of
+        Nothing -> error $ "encryptExisting: " <> name <> " is not a field of this table"
+        Just candidate
+          | not (isEncrypted candidate) -> error $ "encryptExisting: " <> name <> " is not EncryptedHashedField"
+          | otherwise -> pure candidate
+      let legacy = legacyPlainColumn (haskellType source) name
+      when (any (\candidate -> fieldName candidate == legacyDecField legacy) acc) $
+        error $
+          "encryptExisting: " <> legacyDecField legacy <> " is already a field; the generator adds it"
+      beams <- makeBeamFields (legacyDecField legacy) (legacyDecType legacy)
+      beam <- case beams of
+        [one] ->
+          pure $
+            one{bFieldName = legacyColumn legacy,
+                bToTType = fmap (\expr -> TransformerFunction expr PureT True) (legacyClear legacy)
+               }
+        _ -> error $ "encryptExisting: " <> name <> " did not become one plaintext column"
+      let dec =
+            FieldDef
+              { fieldName = legacyDecField legacy,
+                haskellType = hFieldType beam,
+                beamFields = [beam],
+                fromTType = Nothing,
+                isEncrypted = False,
+                relation = Nothing,
+                relationalTableNameHaskell = Nothing
+              }
+      pure $ insertAfter name dec acc
+    insertAfter _ dec [] = [dec]
+    insertAfter wanted dec (candidate : rest)
+      | fieldName candidate == wanted = candidate : dec : rest
+      | otherwise = candidate : insertAfter wanted dec rest
 
 modifyWithIdRelationalFields :: StorageParserM ()
 modifyWithIdRelationalFields = do
@@ -1235,6 +1298,62 @@ makeTF impObj func =
             else maybe (error $ "Function " <> func <> " not imported") (\nm -> nm <> "." <> name) $ impObj ^? ix acc_imports . key (fromString name) . _String
         else name
 
+-- | Column types for an EncryptedHashedField with no manual beamFields.
+-- Strict Text gives Text and DbHash. Maybe Text gives Maybe Text and Maybe DbHash.
+defaultEncryptedBeamTypes :: String -> (String, String)
+defaultEncryptedBeamTypes haskellType =
+  if isMaybeType haskellType
+    then ("Maybe Text", "Maybe Kernel.External.Encryption.DbHash")
+    else ("Text", "Kernel.External.Encryption.DbHash")
+
+-- | The plaintext column kept beside a field listed in encryptExisting.
+-- The domain field is nameDec. The beam column keeps the old name.
+-- Maybe Text is cleared with Nothing. Strict Text is left as the Dec value:
+-- Nothing does not fit a non-null Text column.
+data LegacyPlainColumn = LegacyPlainColumn
+  { legacyDecField :: String,
+    legacyDecType :: String,
+    legacyColumn :: String,
+    legacyColumnType :: String,
+    legacyClear :: Maybe String
+  }
+  deriving (Show, Eq)
+
+legacyPlainColumn :: String -> String -> LegacyPlainColumn
+legacyPlainColumn haskellType fieldName =
+  let plain = if isMaybeType haskellType then "Maybe Text" else "Text"
+   in LegacyPlainColumn
+        { legacyDecField = fieldName <> "Dec",
+          legacyDecType = plain,
+          legacyColumn = fieldName,
+          legacyColumnType = plain,
+          legacyClear = if isMaybeType haskellType then Just "Nothing" else Nothing
+        }
+
+-- | beamFields and encryptExisting would each describe the same columns.
+encryptExistingBeamError :: String -> Bool -> Maybe String
+encryptExistingBeamError field True = Just $ field <> ": encryptExisting and beamFields both describe this column"
+encryptExistingBeamError _ False = Nothing
+
+-- | Default toTType for the encrypted column and the hash column.
+-- Strict Text uses &. Maybe Text uses <&>.
+defaultEncryptedToTTypes :: String -> String -> (String, String)
+defaultEncryptedToTTypes haskellType fieldName =
+  let columnOp = if isMaybeType haskellType then " <&> " else " & "
+   in ( "(" <> fieldName <> columnOp <> "unEncrypted . encrypted)",
+        "(" <> fieldName <> columnOp <> "hash)"
+      )
+
+-- | Default fromTType for an EncryptedHashedField with no manual fromTType.
+-- The trailing "|E" is the embedded-expression marker read by makeTF.
+defaultEncryptedFromTType :: String -> String -> String
+defaultEncryptedFromTType haskellType fieldName =
+  let encrypted = fieldName <> "Encrypted"
+      hashed = fieldName <> "Hash"
+   in if isMaybeType haskellType
+        then "EncryptedHashed <$> (Encrypted <$> " <> encrypted <> ") <*> " <> hashed <> "|E"
+        else "EncryptedHashed (Encrypted " <> encrypted <> ") " <> hashed <> "|E"
+
 makeBeamFields :: String -> String -> StorageParserM [BeamField]
 makeBeamFields fieldName haskellType = do
   sqlTypeMapper <- asks (.sqlMapper)
@@ -1254,15 +1373,14 @@ makeBeamFields fieldName haskellType = do
   if isEncryptedHashedField && not (has (ix acc_beamFields . _Object . ix (fromString fieldName) . _Object) obj)
     then do
       -- its a excrypted field and needs default beam fields --
-      let isFieldMaybeType = isMaybeType haskellType
+      let (bEncryptedFieldType, bHashFieldType) = defaultEncryptedBeamTypes haskellType
           bEncryptedFieldName = fieldName ++ "Encrypted"
           bHashFieldName = fieldName ++ "Hash"
-          bEncryptedFieldType = bool "Text" "Maybe Text" isFieldMaybeType
-          bHashFieldType = bool "Kernel.External.Encryption.DbHash" "Maybe Kernel.External.Encryption.DbHash" isFieldMaybeType
           qType = makeTypeQualified defaultTypeImportMap (Just moduleName) (Just excludedList) (Just dataList) (Just defaultImportModule) impObj
           getToTType fn = obj ^? (ix acc_toTType . _Object) >>= preview (ix (fromString fn) . _String . to (makeTF impObj))
-          bEncryptedFieldDefaultToTType = TransformerFunction ("(" <> fieldName <> bool " & " " <&> " (isMaybeType haskellType) <> "unEncrypted . encrypted)") PureT True
-          bHashFieldDefaultToTType = TransformerFunction ("(" <> fieldName <> bool " & " " <&> " (isMaybeType haskellType) <> "hash)") PureT True
+          (encryptedToTType, hashToTType) = defaultEncryptedToTTypes haskellType fieldName
+          bEncryptedFieldDefaultToTType = TransformerFunction encryptedToTType PureT True
+          bHashFieldDefaultToTType = TransformerFunction hashToTType PureT True
       pure $
         [ BeamField
             { bFieldName = bEncryptedFieldName,

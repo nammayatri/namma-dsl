@@ -1,6 +1,6 @@
 {-# LANGUAGE LambdaCase #-}
 
-module NammaDSL.Generator.Haskell.BeamQueries (generateBeamQueries, BeamQueryCode (..), DefaultQueryCode (..), ExtraQueryCode (..)) where
+module NammaDSL.Generator.Haskell.BeamQueries (generateBeamQueries, generateQueryParams, BeamQueryCode (..), DefaultQueryCode (..), ExtraQueryCode (..)) where
 
 import Control.Lens ((%~), (.~), (^.))
 import Control.Monad (forM_, when)

@@ -79,12 +79,13 @@ data TableDef = TableDef
     extraOperations :: [ExtraOperations],
     intermediateTransformers :: IntermediateTransformers,
     indexes :: [IndexDef],
-    configPilot :: Maybe ConfigPilotDef
+    configPilot :: Maybe ConfigPilotDef,
+    encryptExisting :: [String]
   }
   deriving (Show, Generic)
 
 instance Default TableDef where
-  def = TableDef mempty mempty [] [] mempty [] Nothing [] [] [] [] [] Nothing False [] Nothing [MakeTableInstances] [] [] def [] Nothing
+  def = TableDef mempty mempty [] [] mempty [] Nothing [] [] [] [] [] Nothing False [] Nothing [MakeTableInstances] [] [] def [] Nothing []
 
 data CachedQueryDef = CachedQueryDef
   { cQueryName :: String,
