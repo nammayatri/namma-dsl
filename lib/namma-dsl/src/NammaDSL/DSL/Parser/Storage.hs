@@ -8,7 +8,7 @@
 {-# OPTIONS_GHC -Wno-unused-top-binds #-}
 {-# OPTIONS_GHC -Wwarn=x-partial #-}
 
-module NammaDSL.DSL.Parser.Storage (storageParser, getOldSqlFile, debugParser, runAnyParser, sqlCleanedLineParser, SQL_MANIPULATION, defaultEncryptedBeamTypes, defaultEncryptedFromTType, defaultEncryptedToTTypes, LegacyPlainColumn (..), legacyPlainColumn, encryptExistingBeamError) where
+module NammaDSL.DSL.Parser.Storage (storageParser, getOldSqlFile, debugParser, runAnyParser, sqlCleanedLineParser, SQL_MANIPULATION, defaultEncryptedBeamTypes, defaultEncryptedFromTType, defaultEncryptedToTTypes, encryptExistingBeamError, encryptExistingTypeError, fallbackWithoutEncryptExistingError, legacyDecQueryParamError, fallbackDomainType, fallbackModule, fallbackHelper, defaultFallbackFromTType, isFallbackEncryptedType, encryptedQueryParamType) where
 
 import Control.Lens.Combinators
 import Control.Lens.Operators
@@ -31,7 +31,7 @@ import qualified Data.List.Extra as L
 import Data.List.Split (split, splitOn, splitWhen, whenElt)
 import Data.Map (Map)
 import qualified Data.Map as M
-import Data.Maybe (catMaybes, fromMaybe, isJust, maybeToList)
+import Data.Maybe (catMaybes, fromMaybe, isJust, mapMaybe, maybeToList)
 import Data.Set (Set)
 import qualified Data.Set as S
 import qualified Data.Text as T
@@ -209,15 +209,30 @@ parseFields = do
               if has (ix acc_beamFields . _Object . ix fieldKey . _Object) obj
                 then Nothing
                 else getFieldRelationAndHaskellType $ typeQualifiedHaskellType <> optionalRelation
-            isEncryptedHashedField = "EncryptedHashedField" `T.isInfixOf` (T.pack haskellType)
+            isEncryptedHashedField = isEncryptedHashedYamlType haskellType
+            isFallbackField = isFallbackEncryptedType haskellType
             getDefaultFromTTypeForEncryptedField fn = pure $ makeTF impObj (defaultEncryptedFromTType haskellType fn)
+            getDefaultFromTTypeForFallbackField fn = pure $ makeTF impObj (defaultFallbackFromTType typeQualifiedHaskellType fn)
         pure $
           FieldDef
             { fieldName = fieldName,
               haskellType = typeQualifiedHaskellType,
               beamFields = getbeamFields,
-              fromTType = maybe (if isEncryptedHashedField then getDefaultFromTTypeForEncryptedField fieldName else if length getbeamFields > 1 then error ("Complex type (" <> fieldName <> ") should have fromTType function") else Nothing) pure parseFromTType,
-              isEncrypted = isEncryptedHashedField,
+              fromTType =
+                maybe
+                  ( if isEncryptedHashedField
+                      then getDefaultFromTTypeForEncryptedField fieldName
+                      else
+                        if isFallbackField
+                          then getDefaultFromTTypeForFallbackField fieldName
+                          else
+                            if length getbeamFields > 1
+                              then error ("Complex type (" <> fieldName <> ") should have fromTType function")
+                              else Nothing
+                  )
+                  pure
+                  parseFromTType,
+              isEncrypted = isEncryptedHashedField || isFallbackField,
               relation = fst <$> fieldRelationAndModule,
               relationalTableNameHaskell = snd <$> fieldRelationAndModule
             }
@@ -225,7 +240,8 @@ parseFields = do
     Just fM -> do
       f <- fM
       let encryptExistingNames = parseEncryptExisting obj
-      f' <- addLegacyPlainFields obj encryptExistingNames f
+      f' <- applyEncryptExistingFallback obj encryptExistingNames f
+      maybe (pure ()) error (fallbackWithoutEncryptExistingError encryptExistingNames f')
       let containsEncryptedField = any isEncrypted f'
       modify $ \s -> s {tableDef = (tableDef s) {fields = f', containsEncryptedField = containsEncryptedField, encryptExisting = encryptExistingNames}}
     Nothing -> throwError $ InternalError "Error Parsing Fields"
@@ -238,13 +254,14 @@ parseEncryptExisting obj =
     Just (Array arr) -> map valueToString (V.toList arr)
     Just _ -> error "encryptExisting must be a list of field names"
 
--- | For each encryptExisting name, keep the encrypted field and insert nameDec
--- after it. The Dec beam column uses the old name. A beamFields entry for the
--- same name is an error: the list is the only description of those columns.
-addLegacyPlainFields :: Object -> [String] -> [FieldDef] -> StorageParserM [FieldDef]
-addLegacyPlainFields obj names defs = foldlM insertDec defs (L.nub names)
+-- | For each encryptExisting name, keep one domain field and three beam
+-- columns: encrypted, hash, and the old plaintext column. YAML writes
+-- EncryptedHashedWithFallbackField; leftover stays inside that value.
+-- A beamFields entry for the same name is an error.
+applyEncryptExistingFallback :: Object -> [String] -> [FieldDef] -> StorageParserM [FieldDef]
+applyEncryptExistingFallback obj names defs = foldlM rewriteField defs (L.nub names)
   where
-    insertDec acc name = do
+    rewriteField acc name = do
       let hasBeam =
             has (ix acc_beamFields . _Object . ix (fromString name)) obj
               || has (ix acc_beamFields . _Object . ix (fromString (name <> "Dec"))) obj
@@ -253,36 +270,51 @@ addLegacyPlainFields obj names defs = foldlM insertDec defs (L.nub names)
         Nothing -> pure ()
       source <- case find (\candidate -> fieldName candidate == name) acc of
         Nothing -> error $ "encryptExisting: " <> name <> " is not a field of this table"
-        Just candidate
-          | not (isEncrypted candidate) -> error $ "encryptExisting: " <> name <> " is not EncryptedHashedField"
-          | otherwise -> pure candidate
-      let legacy = legacyPlainColumn (haskellType source) name
-      when (any (\candidate -> fieldName candidate == legacyDecField legacy) acc) $
-        error $
-          "encryptExisting: " <> legacyDecField legacy <> " is already a field; the generator adds it"
-      beams <- makeBeamFields (legacyDecField legacy) (legacyDecType legacy)
-      beam <- case beams of
+        Just candidate ->
+          case encryptExistingTypeError name (haskellType candidate) of
+            Just msg -> error msg
+            Nothing -> pure candidate
+      leftoverBeams <- makeBeamFields name "Maybe Text"
+      let fallbackType = fallbackDomainType (haskellType source)
+          rewriteBeam beam
+            | bFieldName beam == name <> "Encrypted" =
+              beam
+                { hFieldType = fallbackType,
+                  bFieldType = nullableBeamType (bFieldType beam),
+                  bConstraints = filter (/= NotNull) (bConstraints beam),
+                  bToTType = Nothing
+                }
+            | bFieldName beam == name <> "Hash" =
+              beam
+                { hFieldType = fallbackType,
+                  bFieldType = nullableBeamType (bFieldType beam),
+                  bConstraints = filter (/= NotNull) (bConstraints beam),
+                  bToTType = Nothing
+                }
+            | otherwise = beam
+      leftover <- case leftoverBeams of
         [one] ->
+          -- Beam columns stay nullable while leftover exists, including a
+          -- strict domain field whose old column was NOT NULL.
+          -- toTType is the tuple let in the query generator, not a per-column function.
           pure $
-            one{bFieldName = legacyColumn legacy,
-                bToTType = fmap (\expr -> TransformerFunction expr PureT True) (legacyClear legacy)
+            one{hFieldType = fallbackType,
+                bConstraints = filter (/= NotNull) (bConstraints one),
+                bToTType = Nothing,
+                bIsEncrypted = False
                }
         _ -> error $ "encryptExisting: " <> name <> " did not become one plaintext column"
-      let dec =
-            FieldDef
-              { fieldName = legacyDecField legacy,
-                haskellType = hFieldType beam,
-                beamFields = [beam],
-                fromTType = Nothing,
-                isEncrypted = False,
-                relation = Nothing,
-                relationalTableNameHaskell = Nothing
+      let rewritten =
+            source
+              { haskellType = fallbackType,
+                beamFields = map rewriteBeam (beamFields source) <> [leftover],
+                fromTType = Just (makeTF obj (defaultFallbackFromTType (haskellType source) name)),
+                isEncrypted = True
               }
-      pure $ insertAfter name dec acc
-    insertAfter _ dec [] = [dec]
-    insertAfter wanted dec (candidate : rest)
-      | fieldName candidate == wanted = candidate : dec : rest
-      | otherwise = candidate : insertAfter wanted dec rest
+      when (any (\candidate -> fieldName candidate == name <> "Dec") acc) $
+        error $
+          "encryptExisting: " <> name <> "Dec is already a field"
+      pure $ map (\candidate -> if fieldName candidate == name then rewritten else candidate) acc
 
 modifyWithIdRelationalFields :: StorageParserM ()
 modifyWithIdRelationalFields = do
@@ -392,12 +424,12 @@ parseCachedQueries = do
       parseKeyParam paramValue = case paramValue of
         pObj@(Object _) ->
           let (paramKey, paramType) = head $ mkList pObj
-           in Variable paramKey (makeTypeQualified' paramType)
+           in Variable paramKey (encryptedQueryParamType $ makeTypeQualified' paramType)
         pStr@(String _) ->
           let paramKey = valueToString pStr
            in if "|C" `L.isInfixOf` paramKey
                 then parseConstantParam paramKey
-                else Variable paramKey (haskellType $ fromMaybe (error "Param Key not found in fields") $ find (\f -> (fieldName f) == paramKey) fields)
+                else Variable paramKey (encryptedQueryParamType $ haskellType $ fromMaybe (error "Param Key not found in fields") $ find (\f -> (fieldName f) == paramKey) fields)
         _ -> error "Invalid Param Type"
       parseCachedQuery cquery =
         let cQueryName = fst cquery
@@ -437,6 +469,23 @@ parseCachedQueries = do
       "One" -> COne
       _ -> error "Invalid ReturnType"
 
+-- | A find by an encryptExisting domain field takes the plaintext search
+-- value. The leftover column and the hash column are matched in generated SQL.
+makeWhereQueryParam :: [FieldDef] -> [BeamField] -> Value -> QueryParam
+makeWhereQueryParam fds bfs val =
+  let qp = makeQueryParam fds bfs val
+   in case find (\field -> fieldName field == qp.qpName && isFallbackEncryptedType (haskellType field)) fds of
+        Just _
+          | not qp.qpIsBeam ->
+            qp
+              { qpType = "Kernel.Prelude.Text",
+                qpExtParam = fmap setPlainSearchType qp.qpExtParam
+              }
+        _ -> qp
+  where
+    setPlainSearchType (Variable n _) = Variable n "Kernel.Prelude.Text"
+    setPlainSearchType constant = constant
+
 makeQueryParam :: [FieldDef] -> [BeamField] -> Value -> QueryParam
 makeQueryParam fds bfs val = case val of
   st@(String _) ->
@@ -448,7 +497,8 @@ makeQueryParam fds bfs val = case val of
           else -- Normal Case
 
             let ((_, fldType), _) = searchForKey fds fd
-             in QueryParam {qpName = fd, qpType = fldType, qpExtParam = Nothing, qpIsBeam = False}
+                queryType = encryptedQueryParamType fldType
+             in QueryParam {qpName = fd, qpType = queryType, qpExtParam = Nothing, qpIsBeam = False}
   rawC@(Object _) ->
     let (fd, sval) = fromMaybe (error "Invalid Query Param") $ headMay (mkList rawC)
      in if ("|C" `L.isInfixOf` sval)
@@ -462,7 +512,8 @@ makeQueryParam fds bfs val = case val of
                   else -- Normal Case
 
                     let ((_, fldType), _) = searchForKey fds fd
-                     in QueryParam {qpName = fd, qpType = fldType, qpExtParam = Just (Variable fdR fldType), qpIsBeam = False}
+                        queryType = encryptedQueryParamType fldType
+                     in QueryParam {qpName = fd, qpType = queryType, qpExtParam = Just (Variable fdR queryType), qpIsBeam = False}
   _ -> error "Not a proper QueryParam Definition"
   where
     getValAndExt :: String -> (String, String)
@@ -478,6 +529,7 @@ parseQueries = do
   excludedList <- gets (.extraParseInfo.excludedImportList)
   dList <- gets (.extraParseInfo.dList)
   fields <- gets (.tableDef.fields)
+  encryptExistingNames <- gets (.tableDef.encryptExisting)
   impObj <- gets (.extraParseInfo.yamlObject)
   obj <- gets (.extraParseInfo.dataObject)
   defaultImportModule <- asks (.domainTypeModulePrefix)
@@ -491,7 +543,8 @@ parseQueries = do
             queryDataObj = snd query
             kvFunction = fromMaybe (error "kvFunction is neccessary") (queryDataObj ^? ix acc_kvFunction . _String)
             params = addDefaultUpdatedAtToQueryParams kvFunction fields $ fromMaybe [] (queryDataObj ^? ix acc_params . _Array . to V.toList . to (map (makeQueryParam fields bFields)))
-            whereClause = fromMaybe EmptyWhere (queryDataObj ^? ix acc_where . to (parseWhereClause (makeQueryParam fields bFields) "eq"))
+            whereClause = fromMaybe EmptyWhere (queryDataObj ^? ix acc_where . to (parseWhereClause (makeWhereQueryParam fields bFields) "eq"))
+        maybe (pure ()) error (legacyDecQueryParamError encryptExistingNames fields params)
         orderBy <- forM (queryDataObj ^? ix acc_orderBy) $ parseOrderBy moduleName queryName kvFunction fields
         let takeFullObjectAsParam = fromMaybe False (queryDataObj ^? ix acc_fullObjectAsParam . _Bool)
             typeConstraint = queryDataObj ^? ix acc_typeConstraint . _String
@@ -1109,7 +1162,7 @@ modifyRelationalTableDef allTableDefs tableDef@TableDef {..} = do
                   params = [],
                   whereClause =
                     Leaf
-                      ( QueryParam {qpName = fieldName, qpType = haskellType, qpExtParam = Nothing, qpIsBeam = False},
+                      ( QueryParam {qpName = fieldName, qpType = encryptedQueryParamType haskellType, qpExtParam = Nothing, qpIsBeam = False},
                         Just Eq
                       ),
                   orderBy = Just defaultOrderBy,
@@ -1122,7 +1175,7 @@ modifyRelationalTableDef allTableDefs tableDef@TableDef {..} = do
                   params = [],
                   whereClause =
                     Leaf
-                      ( QueryParam {qpName = fieldName, qpType = haskellType, qpExtParam = Nothing, qpIsBeam = False},
+                      ( QueryParam {qpName = fieldName, qpType = encryptedQueryParamType haskellType, qpExtParam = Nothing, qpIsBeam = False},
                         Just Eq
                       ),
                   orderBy = Just defaultOrderBy,
@@ -1318,34 +1371,152 @@ defaultEncryptedBeamTypes haskellType =
     then ("Maybe Text", "Maybe Kernel.External.Encryption.DbHash")
     else ("Text", "Kernel.External.Encryption.DbHash")
 
--- | The plaintext column kept beside a field listed in encryptExisting.
--- The domain field is nameDec. The beam column keeps the old name.
--- Maybe Text is cleared with Nothing. Strict Text is left as the Dec value:
--- Nothing does not fit a non-null Text column.
-data LegacyPlainColumn = LegacyPlainColumn
-  { legacyDecField :: String,
-    legacyDecType :: String,
-    legacyColumn :: String,
-    legacyColumnType :: String,
-    legacyClear :: Maybe String
-  }
-  deriving (Show, Eq)
-
-legacyPlainColumn :: String -> String -> LegacyPlainColumn
-legacyPlainColumn haskellType fieldName =
-  let plain = if isMaybeType haskellType then "Maybe Text" else "Text"
-   in LegacyPlainColumn
-        { legacyDecField = fieldName <> "Dec",
-          legacyDecType = plain,
-          legacyColumn = fieldName,
-          legacyColumnType = plain,
-          legacyClear = if isMaybeType haskellType then Just "Nothing" else Nothing
-        }
-
 -- | beamFields and encryptExisting would each describe the same columns.
 encryptExistingBeamError :: String -> Bool -> Maybe String
 encryptExistingBeamError field True = Just $ field <> ": encryptExisting and beamFields both describe this column"
 encryptExistingBeamError _ False = Nothing
+
+-- | encryptExisting leftover, hash search, and the fallback helpers are Text.
+-- EncryptedHashedWithFallbackField e Int would still emit those helpers and would not compile.
+encryptExistingTypeError :: String -> String -> Maybe String
+encryptExistingTypeError field haskellType
+  | isEncryptExistingTextType haskellType = Nothing
+  | otherwise =
+    Just $
+      field
+        <> ": encryptExisting requires EncryptedHashedWithFallbackField e Text or Maybe (EncryptedHashedWithFallbackField e Text), got "
+        <> haskellType
+
+-- | EncryptedHashedWithFallbackField is the migration-window type. It is valid
+-- only while leftover exists, so the field must be listed in encryptExisting.
+fallbackWithoutEncryptExistingError :: [String] -> [FieldDef] -> Maybe String
+fallbackWithoutEncryptExistingError encryptNames fields =
+  case find (\field -> isFallbackEncryptedType (haskellType field) && fieldName field `notElem` encryptNames) fields of
+    Nothing -> Nothing
+    Just field ->
+      Just $ fieldName field <> ": EncryptedHashedWithFallbackField requires encryptExisting"
+
+isEncryptExistingTextType :: String -> Bool
+isEncryptExistingTextType haskellType =
+  case words (map unwrapParen (unwrapMaybeType haskellType)) of
+    [hashedField, "e", textType] -> isFallbackEncryptedFieldToken hashedField && isTextToken textType
+    _ -> False
+  where
+    unwrapParen '(' = ' '
+    unwrapParen ')' = ' '
+    unwrapParen c = c
+
+unwrapMaybeType :: String -> String
+unwrapMaybeType haskellType =
+  let trimmed = L.trim haskellType
+      strippedMaybe =
+        fromMaybe
+          trimmed
+          ( L.stripPrefix "Kernel.Prelude.Maybe " trimmed
+              `firstJust` L.stripPrefix "Data.Maybe.Maybe " trimmed
+              `firstJust` L.stripPrefix "Maybe " trimmed
+          )
+   in if strippedMaybe == trimmed
+        then dropParens trimmed
+        else unwrapMaybeType (dropParens strippedMaybe)
+  where
+    firstJust (Just x) _ = Just x
+    firstJust Nothing y = y
+
+dropParens :: String -> String
+dropParens haskellType =
+  let trimmed = L.trim haskellType
+   in case L.stripPrefix "(" trimmed of
+        Just rest
+          | Just inner <- L.stripSuffix ")" (L.trim rest) -> dropParens inner
+        _ -> trimmed
+
+isFallbackEncryptedFieldToken :: String -> Bool
+isFallbackEncryptedFieldToken token =
+  token == "EncryptedHashedWithFallbackField" || ".EncryptedHashedWithFallbackField" `L.isSuffixOf` token
+
+-- | YAML EncryptedHashedField, not the fallback window type.
+isEncryptedHashedYamlType :: String -> Bool
+isEncryptedHashedYamlType haskellType =
+  "EncryptedHashedField" `L.isInfixOf` haskellType && not (isFallbackEncryptedType haskellType)
+
+-- | EncryptedHashedField and EncryptedHashedWithFallbackField both split into
+-- encrypted and hash columns.
+isSplitEncryptedYamlType :: String -> Bool
+isSplitEncryptedYamlType haskellType =
+  isEncryptedHashedYamlType haskellType || isFallbackEncryptedType haskellType
+
+isTextToken :: String -> Bool
+isTextToken token =
+  token `elem` ["Text", "Kernel.Prelude.Text", "Data.Text.Text"]
+
+-- | A YAML update must name the encrypted field. The Dec param is not a
+-- domain field: leftover lives on the fallback value of the encrypted name.
+legacyDecQueryParamError :: [String] -> [FieldDef] -> [QueryParam] -> Maybe String
+legacyDecQueryParamError encryptNames _fields params =
+  case find (\qp -> qp.qpName `elem` map (<> "Dec") encryptNames) params of
+    Nothing -> Nothing
+    Just qp ->
+      let source = fromMaybe qp.qpName (L.stripSuffix "Dec" qp.qpName)
+       in Just $ qp.qpName <> " is a legacy field. Use " <> source <> "."
+
+-- | Domain type for an encryptExisting field. The spec import qualifies
+-- EncryptedHashedWithFallbackField; generation keeps that module.
+fallbackDomainType :: String -> String
+fallbackDomainType haskellType =
+  let _ = fallbackModule haskellType
+   in haskellType
+
+-- | Module of EncryptedHashedWithFallbackField after YAML import qualification.
+-- Tools.Encryption is not assumed: a service may not have that module.
+fallbackModule :: String -> String
+fallbackModule haskellType =
+  case mapMaybe moduleOf (split (whenElt (`elem` ("() []'" :: String))) haskellType) of
+    moduleName : _ -> moduleName
+    [] ->
+      error $
+        "EncryptedHashedWithFallbackField must be imported in the spec: " <> haskellType
+  where
+    moduleOf token
+      | ".EncryptedHashedWithFallbackField" `L.isSuffixOf` token =
+        L.stripSuffix ".EncryptedHashedWithFallbackField" token
+      | ".EncryptedHashedWithFallback" `L.isSuffixOf` token =
+        L.stripSuffix ".EncryptedHashedWithFallback" token
+      | otherwise = Nothing
+
+-- | Helper from the same module as the fallback type.
+fallbackHelper :: String -> String -> String
+fallbackHelper haskellType helper = fallbackModule haskellType <> "." <> helper
+
+isFallbackEncryptedType :: String -> Bool
+isFallbackEncryptedType = L.isInfixOf "EncryptedHashedWithFallbackField"
+
+-- | Query arguments hold the encrypted view. Domain fields stay polymorphic
+-- in @e@, and these type families are not injective, so a free @e@ in a
+-- query signature is ambiguous.
+encryptedQueryParamType :: String -> String
+encryptedQueryParamType haskellType =
+  L.replace "EncryptedHashedField e " "EncryptedHashed " $
+    L.replace "EncryptedHashedWithFallbackField e " "EncryptedHashedWithFallback " haskellType
+
+nullableBeamType :: String -> String
+nullableBeamType beamType
+  | isMaybeType beamType = beamType
+  | otherwise = "Kernel.Prelude.Maybe " <> beamType
+
+-- | fromTType reads encrypted, hash, and the old plaintext column.
+defaultFallbackFromTType :: String -> String -> String
+defaultFallbackFromTType haskellType fieldName =
+  let encrypted = fieldName <> "Encrypted"
+      hashed = fieldName <> "Hash"
+      helper =
+        fallbackHelper haskellType $
+          if isMaybeType haskellType
+            then "fromTTypeMbEncryptedHashedWithFallback"
+            else "fromTTypeEncryptedHashedWithFallback"
+      -- Strict helper throws InternalError, so fromTType must bind it.
+      marker = if isMaybeType haskellType then "|E" else "|ME"
+   in helper <> " " <> encrypted <> " " <> hashed <> " " <> fieldName <> marker
 
 -- | Default toTType for the encrypted column and the hash column.
 -- Strict Text uses &. Maybe Text uses <&>.
@@ -1377,12 +1548,12 @@ makeBeamFields fieldName haskellType = do
   enumList <- gets (.extraParseInfo.enumList)
   impObj <- gets (.extraParseInfo.yamlObject)
   obj <- gets (.extraParseInfo.dataObject)
-  let isEncryptedHashedField = "EncryptedHashedField" `T.isInfixOf` (T.pack haskellType)
+  let isSplitEncryptedField = isSplitEncryptedYamlType haskellType
   let constraintsObj = obj ^? (ix acc_constraints . _Object)
       sqlTypeObj = obj ^? (ix acc_sqlType . _Object)
       beamTypeObj = obj ^? (ix acc_beamType . _Object)
       defaultsObj = obj ^? (ix acc_default . _Object)
-  if isEncryptedHashedField && not (has (ix acc_beamFields . _Object . ix (fromString fieldName) . _Object) obj)
+  if isSplitEncryptedField && not (has (ix acc_beamFields . _Object . ix (fromString fieldName) . _Object) obj)
     then do
       -- its a excrypted field and needs default beam fields --
       let (bEncryptedFieldType, bHashFieldType) = defaultEncryptedBeamTypes haskellType
@@ -1400,7 +1571,7 @@ makeBeamFields fieldName haskellType = do
               bFieldType = qType bEncryptedFieldType,
               bConstraints = getDefaultFieldConstraints bEncryptedFieldName bEncryptedFieldType ++ parseFieldConstraints constraintsObj (fromString bEncryptedFieldName),
               bFieldUpdates = [], -- not required while creating
-              bSqlType = "character varying(255)",
+              bSqlType = fromMaybe "character varying(255)" (sqlTypeObj >>= preview (ix (fromString bEncryptedFieldName) . _String)),
               bDefaultVal = obj ^? (ix acc_default . _Object . ix (fromString bEncryptedFieldName) . _String),
               bToTType = maybe (pure bEncryptedFieldDefaultToTType) pure (getToTType bEncryptedFieldName),
               bfieldExtractor = [],
@@ -1412,7 +1583,7 @@ makeBeamFields fieldName haskellType = do
               bFieldType = qType bHashFieldType,
               bConstraints = getDefaultFieldConstraints bHashFieldName bHashFieldType ++ parseFieldConstraints constraintsObj (fromString bHashFieldName),
               bFieldUpdates = [], -- not required while creating
-              bSqlType = "bytea",
+              bSqlType = fromMaybe "bytea" (sqlTypeObj >>= preview (ix (fromString bHashFieldName) . _String)),
               bDefaultVal = obj ^? (ix acc_default . _Object . ix (fromString bHashFieldName) . _String),
               bToTType = maybe (pure bHashFieldDefaultToTType) pure (getToTType bHashFieldName),
               bfieldExtractor = [],
@@ -1428,7 +1599,7 @@ makeBeamFields fieldName haskellType = do
                 defaultValue = maybe (sqlDefaultsWrtName fName) pure (defaultsObj >>= preview (ix fieldKey . _String))
                 parseToTType = obj ^? (ix acc_toTType . _Object) >>= preview (ix fieldKey . _String . to (makeTF impObj))
                 constraints = L.nub $ getDefaultFieldConstraints fName beamType ++ parseFieldConstraints constraintsObj fieldKey
-                isEncrypted = "EncryptedHashedField" `T.isInfixOf` T.pack tpp
+                isEncrypted = isSplitEncryptedYamlType tpp
              in BeamField
                   { bFieldName = fName,
                     hFieldType = makeTypeQualified defaultTypeImportMap (Just moduleName) (Just excludedList) (Just dataList) (Just defaultImportModule) impObj haskellType,
