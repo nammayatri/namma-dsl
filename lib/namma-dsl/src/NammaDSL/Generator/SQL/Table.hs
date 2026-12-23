@@ -1,6 +1,6 @@
 {-# LANGUAGE BangPatterns #-}
 
-module NammaDSL.Generator.SQL.Table (generateSQL) where
+module NammaDSL.Generator.SQL.Table (generateSQL, whichChanges) where
 
 import Control.Monad (foldM)
 import Data.List (intercalate, isPrefixOf)
@@ -88,14 +88,24 @@ generateUpdateSQL database tableName beamFields = intercalate "\n" . (flip map) 
   AddNotNull -> ("ALTER TABLE " <> database <> ".") <> tableName <> " ALTER COLUMN " <> (mkSnake beamField) <> " SET NOT NULL;"
   DropColumn -> ""
 
-whichChanges :: BeamField -> BeamField -> Either SQL_ERROR [SqlFieldUpdates]
-whichChanges oldField newField = do
+-- | encryptExisting leftover and the new encrypted/hash columns stay nullable
+-- while the old plaintext column exists. DROP NOT NULL on those columns needs
+-- no default: existing rows already hold the old value.
+encryptExistingNullableColumn :: [String] -> String -> Bool
+encryptExistingNullableColumn encryptExistingNames column =
+  column `elem` encryptExistingNames
+    || any (\name -> column == name <> "Encrypted" || column == name <> "Hash") encryptExistingNames
+
+whichChanges :: [String] -> BeamField -> BeamField -> Either SQL_ERROR [SqlFieldUpdates]
+whichChanges encryptExistingNames oldField newField = do
   let nCs = DS.fromList $ bConstraints newField
   let oCs = DS.fromList $ bConstraints oldField
   let addedConstraints = DS.difference nCs oCs
   let removedConstraints = DS.difference oCs nCs
   -- check before --
-  if DS.member NotNull removedConstraints && (isNothing $ bDefaultVal newField)
+  if DS.member NotNull removedConstraints
+    && isNothing (bDefaultVal newField)
+    && not (encryptExistingNullableColumn encryptExistingNames (bFieldName newField))
     then Left ("Cannot drop not null constraint without default value for column " <> bFieldName newField)
     else
       if DS.member NotNull addedConstraints && (isNothing $ bDefaultVal newField)
@@ -121,7 +131,7 @@ getUpdatesAndRest oldSqlFile tableDef = do
   let processChanges acc (columnName, newField) =
         case M.lookup columnName oldSqlFields of
           Just oldField -> do
-            changesResult <- whichChanges oldField newField
+            changesResult <- whichChanges (encryptExisting tableDef) oldField newField
             return $
               if null changesResult
                 then acc

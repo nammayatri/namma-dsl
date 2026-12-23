@@ -376,6 +376,12 @@ letStmt vName rhsExpQ = do
   rhsExp <- lift rhsExpQ
   tell [TH.LetS [TH.ValD valP (TH.NormalB rhsExp) []]]
 
+letTupStmt :: [String] -> Q r TH.Exp -> Writer r TH.Stmt
+letTupStmt names rhsExpQ = do
+  pat <- lift $ tupP (vP <$> names)
+  rhsExp <- lift rhsExpQ
+  tell [TH.LetS [TH.ValD pat (TH.NormalB rhsExp) []]]
+
 compE :: Writer r TH.Stmt -> Q r TH.Exp
 compE stmtW = do
   stmts <- execWriterT stmtW

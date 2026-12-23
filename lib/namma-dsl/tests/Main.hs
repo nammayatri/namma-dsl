@@ -5,6 +5,7 @@ module Main where
 import Control.Exception (ErrorCall (..), evaluate, try)
 import Control.Lens ((^.))
 import Control.Monad (unless)
+import Control.Monad.Writer (execWriterT)
 import Data.Aeson (Value (..))
 import Data.Aeson.Key (fromText)
 import qualified Data.Aeson.KeyMap as KM
@@ -19,13 +20,14 @@ import NammaDSL.DSL.Parser.API (apiParser')
 import NammaDSL.DSL.Parser.Enum (readEnum)
 import NammaDSL.DSL.Parser.HideSecrets (checkHideSecrets, hideSecretsExtensions)
 import NammaDSL.DSL.Parser.Pii (expandNotEncryptedField, isPiiFieldName, isPiiFieldNameWith, notEncryptedPlaintextWarning, plaintextPiiFields)
-import NammaDSL.DSL.Parser.Storage (LegacyPlainColumn (..), defaultEncryptedBeamTypes, defaultEncryptedFromTType, defaultEncryptedToTTypes, encryptExistingBeamError, legacyPlainColumn)
+import NammaDSL.DSL.Parser.Storage (defaultEncryptedBeamTypes, defaultEncryptedFromTType, defaultEncryptedToTTypes, defaultFallbackFromTType, encryptExistingBeamError, encryptExistingTypeError, fallbackDomainType, fallbackWithoutEncryptExistingError, legacyDecQueryParamError)
 import NammaDSL.DSL.Syntax.API (ApiRead (..), TypeObject (..), apiTypes, hideSecretsMapping, types)
 import NammaDSL.DSL.Syntax.Common (RecordType (..))
-import NammaDSL.DSL.Syntax.Storage (BeamField (..), FieldDef (..), QueryParam (..), TFType (PureT), TableDef, TransformerFunction (..))
+import NammaDSL.DSL.Syntax.Storage (BeamField (..), FieldConstraint (NotNull), FieldDef (..), Operator (Eq), Param (Variable), QueryParam (..), SqlFieldUpdates (DropNotNull), TFType (PureT), TableDef, TransformerFunction (..), WhereClause (Leaf))
 import NammaDSL.Generator.Haskell.ApiTypes (apiTypesUnits, previewHaskellTypes, previewHaskellTypesWith)
-import NammaDSL.Generator.Haskell.BeamQueries (generateQueryParams)
+import NammaDSL.Generator.Haskell.BeamQueries (forceEncryptCreateStmt, generateClause, generateQueryParams)
 import NammaDSL.Generator.Haskell.Common (ApiSignatureUnit (..), ApiUnit (..), signatureTypeTH)
+import NammaDSL.Generator.SQL.Table (whichChanges)
 import NammaDSL.Lib.Interpreter (flattenInfixChains, interpreter, interpreterRaw, pprint', separateBracedClauses)
 import NammaDSL.Lib.Types (runQ)
 import NammaDSL.Utils (dashboardAuthCustomHandlerDirectory)
@@ -106,6 +108,10 @@ main = do
   checkEncryptedColumnDefaults
   checkEncryptedUpdateSets
   checkEncryptExisting
+  checkEncryptExistingUpdateSets
+  checkEncryptExistingCreate
+  checkEncryptExistingDropNotNull
+  checkEncryptExistingFind
   checkHideSecretsSpec
   checkReadEnum
 
@@ -260,6 +266,7 @@ checkPiiFieldNames = do
   check "new plain Text is rejected" (bad "panNumber" "Text") True
   check "new Maybe Text is rejected" (bad "email" "Maybe Text") True
   check "EncryptedHashedField is not plain Text" (bad "panNumber" "Maybe (EncryptedHashedField e Text)") False
+  check "EncryptedHashedWithFallbackField is not plain Text" (bad "email" "EncryptedHashedWithFallbackField e Text") False
   check "a field already in HEAD is kept" (grandfathered "email" "Maybe Text") False
   check "extra name rejects new Text" (withExtra "middleName" "Text") True
   check "extra name does nothing while the list is empty" (bad "middleName" "Text") False
@@ -343,35 +350,249 @@ checkEncryptedUpdateSets = do
       unless (got == want) $
         fail (msg <> "\n got:  " <> got <> "\n want: " <> want)
 
--- encryptExisting keeps the old column. Maybe clears it; strict Text cannot take Nothing.
+-- encryptExisting keeps one domain field and three columns. Leftover is
+-- written back through the toTType inverse, never cleared to Nothing.
 checkEncryptExisting :: IO ()
 checkEncryptExisting = do
   check
-    "Maybe keeps Dec and clears the old column"
-    (legacyPlainColumn "Maybe (EncryptedHashedField e Text)" "gstNumber")
-    LegacyPlainColumn
-      { legacyDecField = "gstNumberDec",
-        legacyDecType = "Maybe Text",
-        legacyColumn = "gstNumber",
-        legacyColumnType = "Maybe Text",
-        legacyClear = Just "Nothing"
-      }
+    "Maybe domain type is the qualified fallback field"
+    (fallbackDomainType "Maybe (EncryptedHashedWithFallbackField e Text)")
+    "Maybe (Tools.Encryption.EncryptedHashedWithFallbackField e Text)"
   check
-    "strict keeps Dec and does not write Nothing"
-    (legacyPlainColumn "EncryptedHashedField e Text" "panNumber")
-    LegacyPlainColumn
-      { legacyDecField = "panNumberDec",
-        legacyDecType = "Text",
-        legacyColumn = "panNumber",
-        legacyColumnType = "Text",
-        legacyClear = Nothing
-      }
+    "already qualified fallback type stays qualified"
+    (fallbackDomainType "Maybe (Tools.Encryption.EncryptedHashedWithFallbackField e Text)")
+    "Maybe (Tools.Encryption.EncryptedHashedWithFallbackField e Text)"
+  check
+    "Maybe fromTType reads encrypted, hash, and leftover"
+    (defaultFallbackFromTType "Maybe (EncryptedHashedWithFallbackField e Text)" "certificateNumber")
+    "Tools.Encryption.fromTTypeMbEncryptedHashedWithFallback certificateNumberEncrypted certificateNumberHash certificateNumber|E"
+  check
+    "Strict fromTType binds the InternalError helper"
+    (defaultFallbackFromTType "EncryptedHashedWithFallbackField e Text" "email")
+    "Tools.Encryption.fromTTypeEncryptedHashedWithFallback emailEncrypted emailHash email|ME"
   check "beamFields beside encryptExisting is an error" (encryptExistingBeamError "gstNumber" True) (Just "gstNumber: encryptExisting and beamFields both describe this column")
   check "encryptExisting without beamFields is accepted" (encryptExistingBeamError "gstNumber" False) Nothing
+  check "strict Text fallback field is accepted" (encryptExistingTypeError "email" "EncryptedHashedWithFallbackField e Text") Nothing
+  check "parenthesized Text fallback field is accepted" (encryptExistingTypeError "email" "(EncryptedHashedWithFallbackField e Text)") Nothing
+  check "Maybe Text fallback field is accepted" (encryptExistingTypeError "certificateNumber" "Maybe (EncryptedHashedWithFallbackField e Text)") Nothing
+  check
+    "qualified Text fallback field is accepted"
+    (encryptExistingTypeError "email" "Tools.Encryption.EncryptedHashedWithFallbackField e Kernel.Prelude.Text")
+    Nothing
+  check
+    "qualified Maybe Text fallback field is accepted"
+    (encryptExistingTypeError "certificateNumber" "Kernel.Prelude.Maybe (Tools.Encryption.EncryptedHashedWithFallbackField e Kernel.Prelude.Text)")
+    Nothing
+  check
+    "EncryptedHashedField is rejected for encryptExisting"
+    (encryptExistingTypeError "email" "EncryptedHashedField e Text")
+    (Just "email: encryptExisting requires EncryptedHashedWithFallbackField e Text or Maybe (EncryptedHashedWithFallbackField e Text), got EncryptedHashedField e Text")
+  check
+    "EncryptedHashedWithFallbackField e Int is rejected"
+    (encryptExistingTypeError "count" "EncryptedHashedWithFallbackField e Int")
+    (Just "count: encryptExisting requires EncryptedHashedWithFallbackField e Text or Maybe (EncryptedHashedWithFallbackField e Text), got EncryptedHashedWithFallbackField e Int")
+  check
+    "plain Text is rejected"
+    (encryptExistingTypeError "email" "Text")
+    (Just "email: encryptExisting requires EncryptedHashedWithFallbackField e Text or Maybe (EncryptedHashedWithFallbackField e Text), got Text")
+  check
+    "fallback type without encryptExisting is an error"
+    (fallbackWithoutEncryptExistingError [] [fallbackField])
+    (Just "certificateNumber: EncryptedHashedWithFallbackField requires encryptExisting")
+  check
+    "fallback type listed in encryptExisting is accepted"
+    (fallbackWithoutEncryptExistingError ["certificateNumber"] [fallbackField])
+    Nothing
+  check
+    "Dec param in a YAML update is an error"
+    (legacyDecQueryParamError ["certificateNumber"] [encryptedField] [QueryParam "certificateNumberDec" "Maybe Text" Nothing False])
+    (Just "certificateNumberDec is a legacy field. Use certificateNumber.")
+  check
+    "encrypted param in a YAML update is accepted"
+    (legacyDecQueryParamError ["certificateNumber"] [encryptedField] [QueryParam "certificateNumber" maybeType Nothing False])
+    Nothing
   where
+    maybeType = "Maybe (EncryptedHashedWithFallbackField e Text)"
+    fallbackField =
+      FieldDef
+        { fieldName = "certificateNumber",
+          haskellType = fallbackDomainType maybeType,
+          beamFields = [],
+          fromTType = Nothing,
+          isEncrypted = True,
+          relation = Nothing,
+          relationalTableNameHaskell = Nothing
+        }
+    encryptedField = fallbackField
     check msg got want =
       unless (got == want) $
         fail (msg <> "\n got:  " <> show got <> "\n want: " <> show want)
+
+-- An encryptExisting update writes encrypted, hash, and leftover from the inverse.
+checkEncryptExistingUpdateSets :: IO ()
+checkEncryptExistingUpdateSets = do
+  check
+    "Maybe encryptExisting update writes leftover from the inverse"
+    (printed [maybeFallback] [QueryParam "certificateNumber" fallbackType Nothing False])
+    "[Se.Set Beam.certificateNumberEncrypted certificateNumberEncrypted, Se.Set Beam.certificateNumberHash certificateNumberHash, Se.Set Beam.certificateNumber certificateNumberPlain]"
+  check
+    "strict encryptExisting update writes leftover from the inverse"
+    (printed [strictFallback] [QueryParam "panNumber" strictFallbackType Nothing False])
+    "[Se.Set Beam.panNumberEncrypted panNumberEncrypted, Se.Set Beam.panNumberHash panNumberHash, Se.Set Beam.panNumber panNumberPlain]"
+  where
+    fallbackType = fallbackDomainType "Maybe (EncryptedHashedWithFallbackField e Text)"
+    strictFallbackType = fallbackDomainType "EncryptedHashedWithFallbackField e Text"
+    printed fields params =
+      case generateQueryParams fields params of
+        [expr] -> pprint' (runQ (def :: TableDef) expr)
+        _ -> ""
+    maybeFallback = fallbackField "certificateNumber" fallbackType
+    strictFallback = fallbackField "panNumber" strictFallbackType
+    fallbackField name haskellType =
+      let column col typ encrypted =
+            BeamField
+              { bFieldName = col,
+                hFieldType = haskellType,
+                bFieldType = typ,
+                bConstraints = [],
+                bFieldUpdates = [],
+                bSqlType = "",
+                bDefaultVal = Nothing,
+                bfieldExtractor = [],
+                bToTType = Nothing,
+                bIsEncrypted = encrypted
+              }
+       in FieldDef
+            { fieldName = name,
+              haskellType = haskellType,
+              beamFields =
+                [ column (name <> "Encrypted") "Maybe Text" True,
+                  column (name <> "Hash") "Maybe Kernel.External.Encryption.DbHash" True,
+                  column name "Maybe Text" False
+                ],
+              fromTType = Nothing,
+              isEncrypted = True,
+              relation = Nothing,
+              relationalTableNameHaskell = Nothing
+            }
+    check msg got want =
+      unless (got == want) $
+        fail (msg <> "\n got:  " <> got <> "\n want: " <> want)
+
+-- Create reads the domain field with a record dot.
+checkEncryptExistingCreate :: IO ()
+checkEncryptExistingCreate = do
+  check
+    "Maybe encryptExisting create maps forceEncrypt over tbl.field"
+    (printed maybeFallback)
+    "certificateNumber <- mapM Tools.Encryption.forceEncrypt tbl.certificateNumber"
+  check
+    "strict encryptExisting create encrypts tbl.field"
+    (printed strictFallback)
+    "email <- Tools.Encryption.forceEncrypt tbl.email"
+  where
+    fallbackType = fallbackDomainType "Maybe (EncryptedHashedWithFallbackField e Text)"
+    strictFallbackType = fallbackDomainType "EncryptedHashedWithFallbackField e Text"
+    maybeFallback = fallbackField "certificateNumber" fallbackType
+    strictFallback = fallbackField "email" strictFallbackType
+    printed field =
+      case runQ (def :: TableDef) (execWriterT (forceEncryptCreateStmt field)) of
+        [stmt] -> pprint' stmt
+        _ -> ""
+    fallbackField name haskellType =
+      FieldDef
+        { fieldName = name,
+          haskellType = haskellType,
+          beamFields = [],
+          fromTType = Nothing,
+          isEncrypted = True,
+          relation = Nothing,
+          relationalTableNameHaskell = Nothing
+        }
+    check msg got want =
+      unless (got == want) $
+        fail (msg <> "\n got:  " <> got <> "\n want: " <> want)
+
+-- A strict leftover column was NOT NULL. encryptExisting makes it nullable
+-- so a rewritten row can store NULL there. DROP NOT NULL needs no default:
+-- existing rows already hold the old value.
+checkEncryptExistingDropNotNull :: IO ()
+checkEncryptExistingDropNotNull = do
+  check
+    "strict leftover DROP NOT NULL needs no default"
+    (whichChanges ["email"] (column "email" [NotNull]) (column "email" []))
+    (Right [DropNotNull])
+  check
+    "strict encrypted column DROP NOT NULL needs no default"
+    (whichChanges ["email"] (column "emailEncrypted" [NotNull]) (column "emailEncrypted" []))
+    (Right [DropNotNull])
+  check
+    "an unrelated DROP NOT NULL without default is still an error"
+    (isLeft (whichChanges ["email"] (column "subscribedBy" [NotNull]) (column "subscribedBy" [])))
+    True
+  where
+    column name constraints =
+      BeamField
+        { bFieldName = name,
+          hFieldType = "Text",
+          bFieldType = "Text",
+          bConstraints = constraints,
+          bFieldUpdates = [],
+          bSqlType = "text",
+          bDefaultVal = Nothing,
+          bfieldExtractor = [],
+          bToTType = Nothing,
+          bIsEncrypted = False
+        }
+    isLeft = \case
+      Left _ -> True
+      Right _ -> False
+    check msg got want =
+      unless (got == want) $
+        fail (msg <> "\n got:  " <> show got <> "\n want: " <> show want)
+
+-- A find by an encryptExisting domain field hashes the plaintext and matches
+-- either the hash column or the leftover plaintext column.
+checkEncryptExistingFind :: IO ()
+checkEncryptExistingFind = do
+  check
+    "strict encryptExisting find searches hash or leftover"
+    (printed emailField "email")
+    "Se.Or [Se.Is Beam.emailHash $ Se.Eq (Kernel.Prelude.Just emailHash), Se.Is Beam.email $ Se.Eq (Kernel.Prelude.Just email)]"
+  check
+    "Maybe encryptExisting find searches hash or leftover"
+    (printed certificateField "certificateNumber")
+    "Se.Or [Se.Is Beam.certificateNumberHash $ Se.Eq (Kernel.Prelude.Just certificateNumberHash), Se.Is Beam.certificateNumber $ Se.Eq (Kernel.Prelude.Just certificateNumber)]"
+  check
+    "Hash|B still searches only the hash column"
+    (printedBeam emailField "emailHash")
+    "Se.Is Beam.emailHash $ Se.Eq emailHashBeam"
+  where
+    fallbackType = fallbackDomainType "EncryptedHashedWithFallbackField e Text"
+    maybeFallbackType = fallbackDomainType "Maybe (EncryptedHashedWithFallbackField e Text)"
+    printed field name =
+      case generateClause [field] False (Leaf (QueryParam name "Kernel.Prelude.Text" Nothing False, Just Eq)) of
+        [expr] -> pprint' (runQ (def :: TableDef) expr)
+        other -> show (length other)
+    printedBeam field name =
+      case generateClause [field] False (Leaf (QueryParam name "Kernel.Prelude.Maybe Kernel.External.Encryption.DbHash" (Just (Variable (name <> "Beam") "Kernel.Prelude.Maybe Kernel.External.Encryption.DbHash")) True, Just Eq)) of
+        [expr] -> pprint' (runQ (def :: TableDef) expr)
+        other -> show (length other)
+    emailField = fallbackField "email" fallbackType
+    certificateField = fallbackField "certificateNumber" maybeFallbackType
+    fallbackField name haskellType =
+      FieldDef
+        { fieldName = name,
+          haskellType = haskellType,
+          beamFields = [],
+          fromTType = Nothing,
+          isEncrypted = True,
+          relation = Nothing,
+          relationalTableNameHaskell = Nothing
+        }
+    check msg got want =
+      unless (got == want) $
+        fail (msg <> "\n got:  " <> got <> "\n want: " <> want)
 
 -- hideSecrets drops named fields. A floor name in neither list fails generation.
 -- A sum stores an in-spec payload as the audit type built for it, and leaves a
