@@ -22,6 +22,7 @@ import Data.Maybe (catMaybes, fromJust, fromMaybe, isJust, isNothing)
 import qualified Data.Text as T
 import qualified Data.Text as Text
 import NammaDSL.Config (DefaultImports (..), GenerationType (CACHED_QUERIES))
+import NammaDSL.DSL.Parser.Storage (encryptedQueryParamType)
 import NammaDSL.DSL.Syntax.Storage
 import NammaDSL.Generator.Haskell.Common (checkForPackageOverrides)
 import NammaDSL.GeneratorCore
@@ -181,7 +182,7 @@ generateDeleteCachedQuery storageRead tableDef cachedQuery = do
     TH.sigDW (TH.mkName cachedQuery.cQueryName) $ do
       TH.forallT [] _funcSign $ do
         let returnType = vT "m" ~~ _UnitType
-        let typeParams = cT . getVarParamType <$> _functionParamFields
+        let typeParams = cT . encryptedQueryParamType . getVarParamType <$> _functionParamFields
         TH.appendInfixT "->" $ NE.fromList (typeParams <> [returnType])
     TH.funDW (TH.mkName cachedQuery.cQueryName) $ do
       let patParams = vP . getParamName <$> _functionParamFields
@@ -227,7 +228,7 @@ generateCachedQuery storageRead tableDef cachedQuery = do
     TH.sigDW (TH.mkName cachedQuery.cQueryName) $ do
       TH.forallT [] _funcSign $ do
         let returnType = vT "m" ~~ generateCachedQueryReturnType
-        let typeParams = cT . getVarParamType <$> _functionParamFields
+        let typeParams = cT . encryptedQueryParamType . getVarParamType <$> _functionParamFields
         TH.appendInfixT "->" $ NE.fromList (typeParams <> [returnType])
     TH.funDW (TH.mkName cachedQuery.cQueryName) $ do
       let patParams = vP . getParamName <$> _functionParamFields

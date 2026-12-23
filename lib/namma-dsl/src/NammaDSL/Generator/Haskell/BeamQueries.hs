@@ -1,9 +1,9 @@
 {-# LANGUAGE LambdaCase #-}
 
-module NammaDSL.Generator.Haskell.BeamQueries (generateBeamQueries, generateQueryParams, BeamQueryCode (..), DefaultQueryCode (..), ExtraQueryCode (..)) where
+module NammaDSL.Generator.Haskell.BeamQueries (generateBeamQueries, generateQueryParams, generateClause, forceEncryptCreateStmt, BeamQueryCode (..), DefaultQueryCode (..), ExtraQueryCode (..)) where
 
 import Control.Lens ((%~), (.~), (^.))
-import Control.Monad (forM_, when)
+import Control.Monad (forM_, unless, when)
 import Control.Monad.Extra (whenJust)
 import Control.Monad.Reader (ask)
 import Data.Bifunctor (first)
@@ -17,6 +17,7 @@ import qualified Data.Text as T
 import qualified Data.Text as Text
 --import qualified Debug.Trace as DT
 import NammaDSL.Config (DefaultImports (..), GenerationType (BEAM_QUERIES))
+import NammaDSL.DSL.Parser.Storage (encryptedQueryParamType, fallbackHelper, isFallbackEncryptedType)
 import NammaDSL.DSL.Syntax.Storage
 import NammaDSL.Generator.Haskell.Common (checkForPackageOverrides)
 import NammaDSL.GeneratorCore
@@ -261,12 +262,14 @@ generateDefaultCreateQuery storageRead = do
   let withIdFields = getAllFieldsWithIdRelation (fields tableDef)
   let dName = domainTypeModulePrefix ++ name ++ "." ++ name
   let _CacheFlow = mkCacheFlow storageRead.cacheFlowType
-  let fungSign = maybe ([_EsqDBFlow, _MonadFlow, _CacheFlow] <> [_HasSchemaName name | isHasSchemaNameRequired']) (pure . vT) tableDef.defaultQueryTypeConstraint
+  let fallbackFields = filter (isFallbackEncryptedType . haskellType) (fields tableDef)
+      baseSign = maybe ([_EsqDBFlow, _MonadFlow, _CacheFlow] <> [_HasSchemaName name | isHasSchemaNameRequired']) (pure . vT) tableDef.defaultQueryTypeConstraint
+      fungSign = [_EncFlow | not (null fallbackFields)] <> baseSign
   TH.decsW $ do
     TH.sigDW "create" $ do
       TH.forallT [] fungSign $
         cT dName --> vT "m" ~~ _UnitType
-    if null withIdFields
+    if null withIdFields && null fallbackFields
       then do
         TH.funDW "create" $ do
           TH.clauseW [] $
@@ -277,11 +280,31 @@ generateDefaultCreateQuery storageRead = do
           TH.clauseW [vP "tbl"] $
             TH.normalB $
               TH.doEW do
+                forM_ fallbackFields forceEncryptCreateStmt
                 forM_ withIdFields makeCreateWithIdFunctionLine
-                TH.noBindSW $ vE "createWithKV" ~* vE "tbl"
+                TH.noBindSW $
+                  if null fallbackFields
+                    then vE "createWithKV" ~* vE "tbl"
+                    else createWithFallbackE dName name fallbackFields
   where
     domainTypeModulePrefix = storageRead.domainTypeModulePrefix <> "."
     queriesModulePrefix = storageRead.queryModulePrefix <> "."
+    createWithFallbackE :: String -> String -> [FieldDef] -> Q TH.Exp
+    createWithFallbackE dName tableName fallbackFields =
+      vE "createWithKV"
+        ~* parenE
+          ( sigE
+              ( pure $
+                  TH.RecUpdE
+                    (TH.VarE "tbl")
+                    [ ( TH.mkName (domainTypeModulePrefix <> tableName <> "." <> fieldName field),
+                        TH.VarE (TH.mkName (fieldName field))
+                      )
+                      | field <- fallbackFields
+                    ]
+              )
+              (cT dName)
+          )
     makeCreateWithIdFunctionLine :: FieldDef -> Writer TH.Stmt
     makeCreateWithIdFunctionLine field = do
       let fieldExpr = vE ("tbl" #. fieldName field)
@@ -296,6 +319,9 @@ generateDefaultCreateQuery storageRead = do
         getModule isFromCached = bool queriesModulePrefix "Storage.CachedQueries." isFromCached -- Cached queries ?? -- TODO
     getAllFieldsWithIdRelation :: [FieldDef] -> [FieldDef]
     getAllFieldsWithIdRelation = filter (\f -> isJust (relation f) && isWithIdRelation (fromJust (relation f)))
+
+_EncFlow :: Q TH.Type
+_EncFlow = cT "EncFlow" ~~ vT "m" ~~ vT "r"
 
 _EsqDBFlow :: Q TH.Type
 _EsqDBFlow = cT "EsqDBFlow" ~~ vT "m" ~~ vT "r"
@@ -320,7 +346,9 @@ generateDefaultCreateManyQuery storageRead = do
   let domainTypeModulePrefix = storageRead.domainTypeModulePrefix <> "."
   let dName = domainTypeModulePrefix ++ name ++ "." ++ name
   let _CacheFlow = mkCacheFlow storageRead.cacheFlowType
-  let fungSign = maybe ([_EsqDBFlow, _MonadFlow, _CacheFlow] <> [_HasSchemaName name | isHasSchemaNameRequired']) (pure . vT) (defaultQueryTypeConstraint def)
+  let fallbackFields = filter (isFallbackEncryptedType . haskellType) (fields def)
+      baseSign = maybe ([_EsqDBFlow, _MonadFlow, _CacheFlow] <> [_HasSchemaName name | isHasSchemaNameRequired']) (pure . vT) (defaultQueryTypeConstraint def)
+      fungSign = [_EncFlow | not (null fallbackFields)] <> baseSign
   TH.decsW $ do
     TH.sigDW "createMany" $ do
       TH.forallT [] fungSign $
@@ -442,23 +470,17 @@ toTTypeInstance storageRead = do
             intermediateTransformerCode (tableDef.intermediateTransformers.getToTTypes)
             monadicToTTypeTransformerCode Nothing
             let fs = filter (removeBeamFieldsWRTRelation . relation) (fields tableDef)
+            forM_ fs $ \hfield ->
+              when (isFallbackEncryptedType (haskellType hfield)) $
+                fallbackTupleLet (fieldName hfield) (haskellType hfield) (fieldName hfield)
             TH.noBindSW $
               TH.recConEW (TH.mkName beamTypeT) $
                 forM_ fs $ \hfield -> do
                   forM_ (beamFields hfield) $ \field -> do
-                    -- if bIsEncrypted field
-                    --   then do
-                    --     let mapOperator = if isMaybeType (bFieldType field) then (~<&>) else (~&)
-                    --     if bFieldName field == fieldName hfield <> "Encrypted" then
-                    --       TH.fieldExpW (TH.mkName $ "Beam." <> bFieldName field) $
-                    --         vE (fieldName hfield) `mapOperator` (vE "unEncrypted" ~. vE "encrypted")
-                    --     else
-                    --       TH.fieldExpW (TH.mkName $ "Beam." <> bFieldName field) $
-                    --         vE (fieldName hfield) `mapOperator` vE "hash"
-                    --     pure ()
-                    --   else do
                     TH.fieldExpW (TH.mkName $ "Beam." <> bFieldName field) $
-                      toTTypeConversionFunction (bToTType field) (haskellType hfield) (toTTypeExtractor (makeExtractorFunction $ bfieldExtractor field) (fieldName hfield)) (bFieldName field)
+                      if isFallbackEncryptedType (haskellType hfield)
+                        then vE (fallbackBeamVar (fieldName hfield) (bFieldName field))
+                        else toTTypeConversionFunction (bToTType field) (haskellType hfield) (toTTypeExtractor (makeExtractorFunction $ bfieldExtractor field) (fieldName hfield)) (bFieldName field)
 
 beamQueries :: StorageRead -> Writer CodeUnit
 beamQueries storageRead = do
@@ -556,6 +578,8 @@ generateBeamQuery :: StorageRead -> [FieldDef] -> String -> QueryDef -> Writer C
 generateBeamQuery storageRead allHaskellFields tableNameHaskell query = do
   let paramFieldNames = nub $ concatMap getNormalFields $ (params query) <> getNormalFieldsFromWhereClause (whereClause query)
   withFunctionSignature storageRead query tableNameHaskell $ do
+    forceEncryptFallbackParams allHaskellFields query
+    hashFallbackSearchParams allHaskellFields query
     monadicToTTypeTransformerCode (Just paramFieldNames)
     let queryParams = generateQueryParams allHaskellFields (query.params)
         isUpdatedAtPresent = any (("updatedAt" ==) . fst) paramFieldNames
@@ -608,7 +632,25 @@ withFunctionSignature storageRead query tableNameHaskell stmts = do
   let domainTypeModulePrefix = storageRead.domainTypeModulePrefix <> "."
   let _CacheFlow = mkCacheFlow storageRead.cacheFlowType
   let defaultFuncSign = maybe ([_EsqDBFlow, _MonadFlow, _CacheFlow] <> [(_HasSchemaName tableNameHaskell) | isHasSchemaNameRequired']) (pure . vT) (def.defaultQueryTypeConstraint)
-  let funcSign = maybe defaultFuncSign (pure . vT) (typeConstraint query)
+      baseSign = maybe defaultFuncSign (pure . vT) (typeConstraint query)
+      funcSign = [_EncFlow | queryWritesFallback def query || querySearchesFallback def query] <> baseSign
+      updateParamNames = fst <$> concatMap getFnParamNameAndType (params query)
+      fallbackSearchNames =
+        fst
+          <$> concatMap
+            getFnParamNameAndType
+            ( filter
+                (\qp -> isFallbackSearchParam def.fields qp)
+                (getWhereClauseQueryParam (whereClause query))
+            )
+      qParams' =
+        map
+          ( \(name, tp) ->
+              if name `elem` fallbackSearchNames && name `notElem` updateParamNames
+                then (name, "Kernel.Prelude.Text")
+                else (name, tp)
+          )
+          qParams
   TH.decsW $ do
     TH.sigDW (TH.mkName query.queryName) $ do
       TH.forallT [] funcSign $ do
@@ -616,7 +658,7 @@ withFunctionSignature storageRead query tableNameHaskell stmts = do
         let typeParams =
               if query.takeFullObjectAsInput
                 then [cT (domainTypeModulePrefix <> tableNameHaskell <> "." <> tableNameHaskell)]
-                else cT . snd <$> qParams
+                else cT . encryptedQueryParamType . snd <$> qParams'
         TH.appendInfixT "->" $ NE.fromList (typeParams <> [returnType])
     TH.funDW (TH.mkName query.queryName) $ do
       let patParams =
@@ -678,23 +720,131 @@ generateQueryParams allFields params = pure @[] . TH.listEW $ forM_ params \(Que
   case ext of
     Nothing -> do
       let fieldDef = fromMaybe (error "Param not found in data type") $ find (\f -> fieldName f == field) allFields
-      forM_ (fieldDef.beamFields) \bField -> do
-        if isJust fieldDef.relation
-          then case fromJust fieldDef.relation of
-            WithIdStrict _ _ -> TH.itemW $ cE "Se.Set" ~* vE ("Beam." <> bFieldName bField) ~* correctSetField Nothing field tp bField
-            WithId _ _ -> TH.itemW $ cE "Se.Set" ~* vE ("Beam." <> bFieldName bField) ~* correctSetField Nothing field tp bField
-            _ -> pure ()
-          else TH.itemW $ cE "Se.Set" ~* vE ("Beam." <> bFieldName bField) ~* (if field == "updatedAt" then (if "Kernel.Prelude.Maybe " `isPrefixOf` (bFieldType bField) then vE "Just" ~* vE "_now" else vE "_now") else correctSetField Nothing field tp bField)
+      if isFallbackEncryptedType (haskellType fieldDef)
+        then writeFallbackSets field
+        else forM_ (fieldDef.beamFields) \bField -> do
+          if isJust fieldDef.relation
+            then case fromJust fieldDef.relation of
+              WithIdStrict _ _ -> TH.itemW $ cE "Se.Set" ~* vE ("Beam." <> bFieldName bField) ~* correctSetField Nothing field tp bField
+              WithId _ _ -> TH.itemW $ cE "Se.Set" ~* vE ("Beam." <> bFieldName bField) ~* correctSetField Nothing field tp bField
+              _ -> pure ()
+            else TH.itemW $ cE "Se.Set" ~* vE ("Beam." <> bFieldName bField) ~* (if field == "updatedAt" then (if "Kernel.Prelude.Maybe " `isPrefixOf` (bFieldType bField) then vE "Just" ~* vE "_now" else vE "_now") else correctSetField Nothing field tp bField)
     Just prm -> do
       if _isBeam
         then TH.itemW $ cE "Se.Set" ~* vE ("Beam." <> field) ~* directPassParamToExpr prm
         else do
           let fieldDef = fromMaybe (error "Param not found in data type") $ find (\f -> fieldName f == field) allFields
-              getParamVal = case prm of
-                Variable n _ -> n
-                Constant n t -> if t == PString then "\"" <> n <> "\"" else n
-          forM_ (fieldDef.beamFields) \bField -> do
-            TH.itemW $ cE "Se.Set" ~* vE ("Beam." <> bFieldName bField) ~* (if field == "updatedAt" then (if "Kernel.Prelude.Maybe " `isPrefixOf` (bFieldType bField) then vE "Just" ~* vE "_now" else vE "_now") else correctSetField (Just getParamVal) field tp bField)
+          if isFallbackEncryptedType (haskellType fieldDef)
+            then writeFallbackSets field
+            else
+              let getParamVal = case prm of
+                    Variable n _ -> n
+                    Constant n t -> if t == PString then "\"" <> n <> "\"" else n
+               in forM_ (fieldDef.beamFields) \bField -> do
+                    TH.itemW $ cE "Se.Set" ~* vE ("Beam." <> bFieldName bField) ~* (if field == "updatedAt" then (if "Kernel.Prelude.Maybe " `isPrefixOf` (bFieldType bField) then vE "Just" ~* vE "_now" else vE "_now") else correctSetField (Just getParamVal) field tp bField)
+
+writeFallbackSets :: String -> Writer TH.Exp
+writeFallbackSets field = do
+  TH.itemW $ cE "Se.Set" ~* vE ("Beam." <> field <> "Encrypted") ~* vE (field <> "Encrypted")
+  TH.itemW $ cE "Se.Set" ~* vE ("Beam." <> field <> "Hash") ~* vE (field <> "Hash")
+  TH.itemW $ cE "Se.Set" ~* vE ("Beam." <> field) ~* vE (field <> "Plain")
+
+queryWritesFallback :: TableDef -> QueryDef -> Bool
+queryWritesFallback tableDef query =
+  "update" `isPrefixOf` query.kvFunction
+    && ( (query.takeFullObjectAsInput && not (null tableDef.encryptExisting))
+           || any (\param -> param.qpName `elem` tableDef.encryptExisting) query.params
+       )
+
+-- | Find by an encryptExisting domain field hashes the plaintext and matches
+-- either the hash column or the leftover plaintext column.
+querySearchesFallback :: TableDef -> QueryDef -> Bool
+querySearchesFallback tableDef query =
+  any (isFallbackSearchLeaf tableDef.fields) (whereLeaves query.whereClause)
+
+whereLeaves :: WhereClause -> [(QueryParam, Maybe Operator)]
+whereLeaves EmptyWhere = []
+whereLeaves (Leaf leaf) = [leaf]
+whereLeaves (Query (_, clauses)) = concatMap whereLeaves clauses
+
+isFallbackSearchLeaf :: [FieldDef] -> (QueryParam, Maybe Operator) -> Bool
+isFallbackSearchLeaf allFields (qp, op) =
+  fromMaybe Eq op == Eq && isFallbackSearchParam allFields qp
+
+isFallbackSearchParam :: [FieldDef] -> QueryParam -> Bool
+isFallbackSearchParam allFields qp =
+  not qp.qpIsBeam
+    && maybe False (isFallbackEncryptedType . haskellType) (find (\field -> fieldName field == qp.qpName) allFields)
+
+hashFallbackSearchParams :: [FieldDef] -> QueryDef -> Writer TH.Stmt
+hashFallbackSearchParams allFields query =
+  forM_ (nub $ map fst $ filter (isFallbackSearchLeaf allFields) (whereLeaves query.whereClause)) $ \qp -> do
+    let src = case qp.qpExtParam of
+          Just (Variable n _) -> n
+          _ -> qp.qpName
+    vP (src <> "Hash") <-- (vE "getDbHash" ~* vE src)
+
+fallbackDualSearchExp :: String -> String -> Q TH.Exp
+fallbackDualSearchExp field searchName =
+  cE "Se.Or"
+    ~* TH.listE
+      [ cE "Se.Is" ~* vE ("Beam." <> field <> "Hash") ~$ operator Eq ~* (vE "Kernel.Prelude.Just" ~* vE (searchName <> "Hash")),
+        cE "Se.Is" ~* vE ("Beam." <> field) ~$ operator Eq ~* (vE "Kernel.Prelude.Just" ~* vE searchName)
+      ]
+
+forceEncryptFallbackParams :: [FieldDef] -> QueryDef -> Writer TH.Stmt
+forceEncryptFallbackParams allFields query =
+  when ("update" `isPrefixOf` query.kvFunction) $
+    forM_ query.params $ \qp ->
+      unless qp.qpIsBeam $
+        whenJust (find (\field -> fieldName field == qp.qpName && isFallbackEncryptedType (haskellType field)) allFields) $ \field -> do
+          let src = case qp.qpExtParam of
+                Just (Variable n _) -> n
+                _ -> qp.qpName
+          -- Update queries must call forceEncryptToTType / forceEncryptToTTypeMb.
+          TH.tupP
+            [ vP (qp.qpName <> "Encrypted"),
+              vP (qp.qpName <> "Hash"),
+              vP (qp.qpName <> "Plain")
+            ]
+            <-- (vE (forceEncryptToTTypeFn field) ~* vE src)
+
+fallbackTupleLet :: String -> String -> String -> Writer TH.Stmt
+fallbackTupleLet field haskellType valueName =
+  letTupStmt
+    [field <> "Encrypted", field <> "Hash", field <> "Plain"]
+    (vE (toTTypeFn haskellType) ~* vE valueName)
+
+fallbackBeamVar :: String -> String -> String
+fallbackBeamVar field beamName
+  | beamName == field <> "Encrypted" = field <> "Encrypted"
+  | beamName == field <> "Hash" = field <> "Hash"
+  | otherwise = field <> "Plain"
+
+-- Create queries must call forceEncrypt. A Maybe field uses mapM.
+forceEncryptCreateStmt :: FieldDef -> Writer TH.Stmt
+forceEncryptCreateStmt field =
+  vP (fieldName field) <-- (forceEncryptCreateExp field ~* vE ("tbl" #. fieldName field))
+
+forceEncryptCreateExp :: FieldDef -> Q TH.Exp
+forceEncryptCreateExp field =
+  if isMaybeType (haskellType field)
+    then vE "mapM" ~* vE (fallbackHelper (haskellType field) "forceEncrypt")
+    else vE (fallbackHelper (haskellType field) "forceEncrypt")
+
+forceEncryptToTTypeFn :: FieldDef -> String
+forceEncryptToTTypeFn field =
+  fallbackHelper (haskellType field) $
+    if isMaybeType (haskellType field)
+      then "forceEncryptToTTypeMb"
+      else "forceEncryptToTType"
+
+toTTypeFn :: String -> String
+toTTypeFn haskellType =
+  fallbackHelper haskellType $
+    if isMaybeType haskellType
+      then "toTTypeMbEncryptedHashedWithFallback"
+      else "toTTypeEncryptedHashedWithFallback"
 
 withIdToTTypeTransformerArg :: TransformerFunction -> BeamField -> String -> Q TH.Exp
 withIdToTTypeTransformerArg tf beamField field
@@ -750,32 +900,41 @@ generateClause allFields isFullObjInp (Leaf (qp', op)) =
       tp = qp.qpType
       ext = qp.qpExtParam
       isBeam = qp.qpIsBeam
-   in case ext of
-        Nothing -> do
-          let fieldDef = fromMaybe (error $ "Param not found in data type " <> field) $ find (\f -> fieldName f == field) allFields
-          beamFields fieldDef <&> \bfield ->
-            cE "Se.Is"
-              ~* vE ("Beam." <> bFieldName bfield)
-              ~$ operator (fromMaybe Eq op)
-              ~* (if isFullObjInp then correctSetField Nothing field tp bfield else correctEqField Nothing field tp bfield)
-        Just prm ->
-          if isBeam
-            then
-              [ cE "Se.Is"
-                  ~* vE ("Beam." <> field)
-                  ~$ operator (fromMaybe Eq op)
-                  ~* directPassParamToExpr prm
-              ]
-            else
-              let fieldDef = fromMaybe (error $ "Param not found in data type " <> field) $ find (\f -> fieldName f == field) allFields
-                  getParamVal = case prm of
-                    Variable n _ -> n
-                    Constant n t -> if t == PString then "\"" <> n <> "\"" else n
-               in beamFields fieldDef <&> \bfield ->
-                    cE "Se.Is"
-                      ~* vE ("Beam." <> bFieldName bfield)
-                      ~$ operator (fromMaybe Eq op)
-                      ~* (if isFullObjInp then correctSetField (Just getParamVal) field tp bfield else correctEqField (Just getParamVal) field tp bfield)
+      searchName = case ext of
+        Just (Variable n _) -> n
+        _ -> field
+      isFallbackSearch =
+        not isBeam
+          && fromMaybe Eq op == Eq
+          && maybe False (isFallbackEncryptedType . haskellType) (find (\f -> fieldName f == field) allFields)
+   in if isFallbackSearch
+        then [fallbackDualSearchExp field searchName]
+        else case ext of
+          Nothing -> do
+            let fieldDef = fromMaybe (error $ "Param not found in data type " <> field) $ find (\f -> fieldName f == field) allFields
+            beamFields fieldDef <&> \bfield ->
+              cE "Se.Is"
+                ~* vE ("Beam." <> bFieldName bfield)
+                ~$ operator (fromMaybe Eq op)
+                ~* (if isFullObjInp then correctSetField Nothing field tp bfield else correctEqField Nothing field tp bfield)
+          Just prm ->
+            if isBeam
+              then
+                [ cE "Se.Is"
+                    ~* vE ("Beam." <> field)
+                    ~$ operator (fromMaybe Eq op)
+                    ~* directPassParamToExpr prm
+                ]
+              else
+                let fieldDef = fromMaybe (error $ "Param not found in data type " <> field) $ find (\f -> fieldName f == field) allFields
+                    getParamVal = case prm of
+                      Variable n _ -> n
+                      Constant n t -> if t == PString then "\"" <> n <> "\"" else n
+                 in beamFields fieldDef <&> \bfield ->
+                      cE "Se.Is"
+                        ~* vE ("Beam." <> bFieldName bfield)
+                        ~$ operator (fromMaybe Eq op)
+                        ~* (if isFullObjInp then correctSetField (Just getParamVal) field tp bfield else correctEqField (Just getParamVal) field tp bfield)
 generateClause allFields isFullObjInp (Query (op, clauses)) = do
   let expList = concat (generateClause allFields isFullObjInp <$> clauses) -- is it correct concat?
   if op `elem` comparisonOperator
@@ -836,10 +995,10 @@ defaultQueryDefs tableDef =
   ]
   where
     getAllFieldNamesWithTypesExcludingPks :: [String] -> [FieldDef] -> [QueryParam]
-    getAllFieldNamesWithTypesExcludingPks pks fieldDefs = map (\fieldDef -> (QueryParam (fieldName fieldDef) (haskellType fieldDef) Nothing False)) $ filter (\fieldDef -> fieldName fieldDef `notElem` (pks ++ ["createdAt"])) fieldDefs
+    getAllFieldNamesWithTypesExcludingPks pks fieldDefs = map (\fieldDef -> (QueryParam (fieldName fieldDef) (encryptedQueryParamType $ haskellType fieldDef) Nothing False)) $ filter (\fieldDef -> fieldName fieldDef `notElem` (pks ++ ["createdAt"])) fieldDefs
 
     getAllPrimaryKeyWithTypes :: [String] -> [FieldDef] -> [(QueryParam, Maybe Operator)]
-    getAllPrimaryKeyWithTypes pks fieldDefs = map (\fieldDef -> (QueryParam {qpName = fieldName fieldDef, qpType = haskellType fieldDef, qpExtParam = Nothing, qpIsBeam = False}, Nothing)) $ filter (\fieldDef -> fieldName fieldDef `elem` pks) fieldDefs
+    getAllPrimaryKeyWithTypes pks fieldDefs = map (\fieldDef -> (QueryParam {qpName = fieldName fieldDef, qpType = encryptedQueryParamType $ haskellType fieldDef, qpExtParam = Nothing, qpIsBeam = False}, Nothing)) $ filter (\fieldDef -> fieldName fieldDef `elem` pks) fieldDefs
 
     primaryKeysAndTypes :: [(QueryParam, Maybe Operator)]
     primaryKeysAndTypes = getAllPrimaryKeyWithTypes (primaryKey tableDef) (fields tableDef)
