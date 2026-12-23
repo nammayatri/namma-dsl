@@ -3,6 +3,7 @@ module Main where
 -- import NammaDSL.App
 -- import NammaDSL.DSL.Parser.Storage (SQL_MANIPULATION, sqlCleanedLineParser)
 import Control.Exception (ErrorCall (..), evaluate, try)
+import Control.Lens ((^.))
 import Control.Monad (unless)
 import Data.Aeson (Value (..))
 import Data.Aeson.Key (fromText)
@@ -16,11 +17,13 @@ import qualified Data.Vector as V
 import NammaDSL.Config (ApiKind (..))
 import NammaDSL.DSL.Parser.API (apiParser')
 import NammaDSL.DSL.Parser.Enum (readEnum)
+import NammaDSL.DSL.Parser.HideSecrets (checkHideSecrets, hideSecretsExtensions)
 import NammaDSL.DSL.Parser.Pii (expandNotEncryptedField, isPiiFieldName, isPiiFieldNameWith, notEncryptedPlaintextWarning, plaintextPiiFields)
 import NammaDSL.DSL.Parser.Storage (LegacyPlainColumn (..), defaultEncryptedBeamTypes, defaultEncryptedFromTType, defaultEncryptedToTTypes, encryptExistingBeamError, legacyPlainColumn)
-import NammaDSL.DSL.Syntax.API (ApiRead (..))
+import NammaDSL.DSL.Syntax.API (ApiRead (..), TypeObject (..), apiTypes, hideSecretsMapping, types)
+import NammaDSL.DSL.Syntax.Common (RecordType (..))
 import NammaDSL.DSL.Syntax.Storage (BeamField (..), FieldDef (..), QueryParam (..), TFType (PureT), TableDef, TransformerFunction (..))
-import NammaDSL.Generator.Haskell.ApiTypes (apiTypesUnits)
+import NammaDSL.Generator.Haskell.ApiTypes (apiTypesUnits, previewHaskellTypes, previewHaskellTypesWith)
 import NammaDSL.Generator.Haskell.BeamQueries (generateQueryParams)
 import NammaDSL.Generator.Haskell.Common (ApiSignatureUnit (..), ApiUnit (..), signatureTypeTH)
 import NammaDSL.Lib.Interpreter (flattenInfixChains, interpreter, interpreterRaw, pprint', separateBracedClauses)
@@ -103,6 +106,7 @@ main = do
   checkEncryptedColumnDefaults
   checkEncryptedUpdateSets
   checkEncryptExisting
+  checkHideSecretsSpec
   checkReadEnum
 
 compareSingleEndpointPrint :: IO ()
@@ -365,6 +369,121 @@ checkEncryptExisting = do
   check "beamFields beside encryptExisting is an error" (encryptExistingBeamError "gstNumber" True) (Just "gstNumber: encryptExisting and beamFields both describe this column")
   check "encryptExisting without beamFields is accepted" (encryptExistingBeamError "gstNumber" False) Nothing
   where
+    check msg got want =
+      unless (got == want) $
+        fail (msg <> "\n got:  " <> show got <> "\n want: " <> show want)
+
+-- hideSecrets drops named fields. A floor name in neither list fails generation.
+-- A sum stores an in-spec payload as the audit type built for it, and leaves a
+-- payload from outside the spec as its own type.
+checkHideSecretsSpec :: IO ()
+checkHideSecretsSpec = do
+  check "a floor name in neither list fails" (hasError "matches the PII name list" (checked [card] [])) True
+  check "hideSecrets accepts the floor name" (null (checked [cardKept] [])) True
+  check "forceKeepSecrets accepts the floor name" (null (checked [cardKeptAsIs] [])) True
+  check "an unknown hideSecrets name fails" (hasError "not a field" (checked [cardUnknown] [])) True
+  check "a name in both lists fails" (hasError "both hideSecrets and forceKeepSecrets" (checked [cardBoth] [])) True
+  check "a reached type does not need derive" (null (checked [cardNoDerive] [])) True
+  check "a response the request does not reach is not floor-checked" (null (checkedFrom ["TripReq"] [address, tripReq] [])) True
+  check "a reached nested floor name fails" (hasError "Address.address" (checkedFrom ["TripReq"] [address, tripWithAddress] [])) True
+  check "a sum does not take hideSecrets" (hasError "is a sum" (checked [sumWithList] [])) True
+  check "the audit record drops the named field" ("aadhaarNumber" `isInfixOf` tRecord) False
+  check "the audit record copies the rest" ("consent :: Int" `isInfixOf` tRecord) True
+  check "an outside payload does not force an audit sum" ("Kernel.Prelude.identity" `isInfixOf` outsidePreview && not ("ReqWithoutSecrets" `isInfixOf` outsidePreview)) True
+  check "an in-spec payload uses its audit type" ("RCApproveDetailsT" `isInfixOf` approvePreview && "hideSecrets inner" `isInfixOf` approvePreview) True
+  check "an outside payload stays its own type" ("SSNApproveT Text" `isInfixOf` approveSumDecl && "SSNApprove inner -> SSNApproveT inner" `isInfixOf` approvePreview && not ("ReqWithoutSecrets" `isInfixOf` approveSumDecl)) True
+  check "an Id payload is not a secret" (null (checked [idOnly] [])) True
+  check "an Id payload is copied when another branch is wrapped" ("UploadProfile inner -> UploadProfileT inner" `isInfixOf` idMixedPreview && "Note inner -> NoteT (hideSecrets inner)" `isInfixOf` idMixedPreview) True
+  check "an in-spec payload is passed to hideSecrets" ("hideSecrets inner" `isInfixOf` identityPreview && "Kernel.Prelude.identity" `isInfixOf` identityPreview) True
+  check "an in-spec field uses its audit type" ("metadata :: DocumentRegisterMetadataT" `isInfixOf` nestedPreview && "metadata = hideSecrets metadata" `isInfixOf` nestedPreview) True
+  check "a list field maps hideSecrets" ("trips :: [TripDetailsT]" `isInfixOf` listPreview && "trips = map hideSecrets trips" `isInfixOf` listPreview) True
+  check "a Maybe field lifts hideSecrets" ("start :: Maybe AddressT" `isInfixOf` maybePreview && "start = hideSecrets <$> start" `isInfixOf` maybePreview) True
+  check "RecordWildCards is emitted when a field is copied" (hideSecretsExtensions [] ["AadhaarCardReq"] [cardKept] == ["RecordWildCards"]) True
+  check "a mapped type is not floor-checked" (null (checkedWith [("MembershipFeeCreateReq", "MembershipFeeCreateReq")] [mappedFee])) True
+  check "a mapped type does not also take a hideSecrets list" (hasError "hideSecretsMapping" (checkedWith [("MembershipFeeCreateReq", "MembershipFeeCreateReq")] [mappedFeeListed])) True
+  check "a mapped type gets no generated instance" (not ("HideSecrets MembershipFeeCreateReq" `isInfixOf` mappedPreview)) True
+  check "a mapped payload is passed to its instance" ("Fee inner -> FeeT (hideSecrets inner)" `isInfixOf` mappedPreview && "FeeT MembershipFeeCreateReq" `isInfixOf` mappedPreview) True
+  check "a mapped field uses the right-hand type" ("fcmConfig :: Maybe FCMConfigUpdateTReq" `isInfixOf` mappedFieldPreview && "fcmConfig = hideSecrets <$> fcmConfig" `isInfixOf` mappedFieldPreview) True
+  check "a type synonym is the inner type" ("HideSecrets DriverHomeLocationAPIEntity" `isInfixOf` synonymPreview && "DriverHomeLocationAPIEntityT" `isInfixOf` synonymPreview && not ("UpdateDriverHomeLocationTReq" `isInfixOf` synonymPreview) && not ("HideSecrets UpdateDriverHomeLocationReq" `isInfixOf` synonymPreview)) True
+  check "a type synonym reaches the inner floor name" (hasError "DriverHomeLocationAPIEntity.address" (checkedFrom ["UpdateDriverHomeLocationReq"] [homeOpen, updateReq] [])) True
+  check "a field that is a type synonym uses the inner audit type" ("location :: DriverHomeLocationAPIEntityT" `isInfixOf` synonymFieldPreview && "location = hideSecrets location" `isInfixOf` synonymFieldPreview) True
+  check "a list synonym maps hideSecrets over the inner type" ("locations :: [DriverHomeLocationAPIEntityT]" `isInfixOf` synonymListPreview && "locations = map hideSecrets locations" `isInfixOf` synonymListPreview) True
+  check "a type synonym does not take hideSecrets" (hasError "type synonym" (checked [updateReqListed] [])) True
+  (_, parsed) <- apiParser' testApiRead hideSecretsYamlFilePath
+  let parsedHide = [hide | TypeObject _ ("AadhaarCardReq", _) _ hide _ <- parsed ^. apiTypes . types]
+  check "the spec list is read" parsedHide [["aadhaarNumber"]]
+  check "the mapping is read" (parsed ^. apiTypes . hideSecretsMapping) [("FCMConfigUpdateReq", "FCMConfigUpdateTReq")]
+  where
+    hideSecretsYamlFilePath = "./tests/hide-secrets-api.yaml"
+    card = mkRec "AadhaarCardReq" [("aadhaarNumber", "Text"), ("consent", "Int")] ["'HideSecrets"] [] []
+    cardKept = mkRec "AadhaarCardReq" [("aadhaarNumber", "Text"), ("consent", "Int")] ["'HideSecrets"] ["aadhaarNumber"] []
+    cardKeptAsIs = mkRec "AadhaarCardReq" [("aadhaarNumber", "Text"), ("consent", "Int")] ["'HideSecrets"] [] ["aadhaarNumber"]
+    cardUnknown = mkRec "AadhaarCardReq" [("consent", "Int")] ["'HideSecrets"] ["aadhaarNumber"] []
+    cardBoth = mkRec "AadhaarCardReq" [("aadhaarNumber", "Text")] ["'HideSecrets"] ["aadhaarNumber"] ["aadhaarNumber"]
+    cardNoDerive = mkRec "AadhaarCardReq" [("consent", "Int")] [] ["consent"] []
+    address = mkRec "Address" [("address", "Text")] [] [] []
+    tripReq = mkRec "TripReq" [("note", "Text")] [] [] []
+    tripWithAddress = mkRec "TripReq" [("start", "Address")] [] [] []
+    metadata = mkRec "DocumentRegisterMetadata" [("driverLicense", "Text"), ("ok", "Int")] [] ["driverLicense"] []
+    registerReq = mkRec "DocumentRegisterReq" [("metadata", "DocumentRegisterMetadata"), ("note", "Text")] [] [] []
+    tripDetails = mkRec "TripDetails" [("vehicleNumber", "Text"), ("ok", "Int")] [] ["vehicleNumber"] []
+    plannerReq = mkRec "TripPlannerReq" [("trips", "[TripDetails]"), ("note", "Text")] [] [] []
+    addressKept = mkRec "Address" [("address", "Text"), ("ok", "Int")] [] ["address"] []
+    locatedReq = mkRec "LocatedReq" [("start", "Maybe Address")] [] [] []
+    sumWithList = TypeObject Data ("RideInfo", ([("enum", "Bus BusRideInfo")], ["'HideSecrets"])) False ["driverName"] []
+    insidePayload = mkRec "GoogleCfgUpdateReq" [("googleMapsUrl", "Text")] ["'HideSecrets"] [] []
+    insideSum = mkEnum "MapsServiceConfigUpdateReq" "GoogleConfigUpdateReq GoogleCfgUpdateReq" ["'HideSecrets"]
+    outsideSum = mkEnum "MapsServiceConfigUpdateReq" "GoogleConfigUpdateReq GoogleCfgUpdateReq" ["'HideSecrets"]
+    rcApprove = mkRec "RCApproveDetails" [("aadhaarNumber", "Text"), ("ok", "Int")] ["'HideSecrets"] ["aadhaarNumber"] []
+    approveSum = mkEnum "ApproveDetails" "RC RCApproveDetails | SSNApprove Text" ["'HideSecrets"]
+    noteReq = mkRec "NoteReq" [("aadhaarNumber", "Text")] ["'HideSecrets"] ["aadhaarNumber"] []
+    recordPreview = previewHaskellTypes [cardKept]
+    tRecord = takeUntil "instance" (dropUntil "data AadhaarCardTReq" recordPreview)
+    dropUntil prefix src
+      | prefix `isPrefixOf` src = drop (length prefix) src
+      | otherwise = case src of
+        [] -> src
+        (_ : rest) -> dropUntil prefix rest
+    takeUntil prefix src
+      | prefix `isPrefixOf` src = ""
+      | otherwise = case src of
+        [] -> src
+        (c : rest) -> c : takeUntil prefix rest
+    outsidePreview = previewHaskellTypes [outsideSum]
+    approvePreview = previewHaskellTypes [rcApprove, approveSum]
+    approveSumDecl = takeUntil "instance" (dropUntil "data ApproveDetailsT" approvePreview)
+    idOnly = mkEnum "Pics" "UploadProfile (Kernel.Types.Id.Id Dashboard.Common.Image)" ["'HideSecrets"]
+    idMixed = mkEnum "Pics" "UploadProfile (Kernel.Types.Id.Id Dashboard.Common.Image) | Note NoteReq" ["'HideSecrets"]
+    idMixedPreview = previewHaskellTypes [noteReq, idMixed]
+    identityPreview = previewHaskellTypes [insidePayload, insideSum]
+    nestedPreview = previewHaskellTypes [metadata, registerReq]
+    listPreview = previewHaskellTypes [tripDetails, plannerReq]
+    maybePreview = previewHaskellTypes [addressKept, locatedReq]
+    mappedFee = mkRec "MembershipFeeCreateReq" [("aadhaarNumber", "Text")] ["'HideSecrets"] [] []
+    mappedFeeListed = mkRec "MembershipFeeCreateReq" [("aadhaarNumber", "Text")] ["'HideSecrets"] ["aadhaarNumber"] []
+    mappedSum = mkEnum "Pay" "Fee MembershipFeeCreateReq" ["'HideSecrets"]
+    mappedPreview = previewHaskellTypesWith [("MembershipFeeCreateReq", "MembershipFeeCreateReq")] ["Pay"] [mappedFee, mappedSum]
+    merchantUpdate = mkRec "MerchantUpdateReq" [("fcmConfig", "Maybe FCMConfigUpdateReq"), ("name", "Text")] ["'HideSecrets"] [] []
+    mappedFieldPreview = previewHaskellTypesWith [("FCMConfigUpdateReq", "FCMConfigUpdateTReq")] ["MerchantUpdateReq"] [merchantUpdate]
+    home = mkRec "DriverHomeLocationAPIEntity" [("address", "Text"), ("tag", "Text")] [] ["address"] []
+    homeOpen = mkRec "DriverHomeLocationAPIEntity" [("address", "Text"), ("tag", "Text")] [] [] []
+    updateReq = mkSynonym "UpdateDriverHomeLocationReq" "DriverHomeLocationAPIEntity"
+    updateReqListed = mkSynonymListed "UpdateDriverHomeLocationReq" "DriverHomeLocationAPIEntity" ["address"]
+    synonymPreview = previewHaskellTypesWith [] ["UpdateDriverHomeLocationReq"] [home, updateReq]
+    wrapReq = mkRec "WrapReq" [("location", "UpdateDriverHomeLocationReq"), ("note", "Text")] [] [] []
+    synonymFieldPreview = previewHaskellTypesWith [] ["WrapReq"] [home, updateReq, wrapReq]
+    locationsRes = mkSynonym "GetHomeLocationsRes" "[DriverHomeLocationAPIEntity]"
+    locationsReq = mkRec "LocationsReq" [("locations", "GetHomeLocationsRes")] [] [] []
+    synonymListPreview = previewHaskellTypesWith [] ["LocationsReq"] [home, locationsRes, locationsReq]
+    mkSynonym name rhs = TypeObject Type (name, ([("type", rhs)], [])) False [] []
+    mkSynonymListed name rhs hide = TypeObject Type (name, ([("type", rhs)], [])) False hide []
+    checked typeObjects extra = checkHideSecrets extra [] (map typeName typeObjects) typeObjects
+    checkedFrom roots typeObjects extra = checkHideSecrets extra [] roots typeObjects
+    checkedWith mapping typeObjects = checkHideSecrets [] mapping (map typeName typeObjects) typeObjects
+    typeName (TypeObject _ (name, _) _ _ _) = name
+    hasError needle messages = any (needle `isInfixOf`) messages
+    mkRec name fields derive hide keep = TypeObject Data (name, (fields, derive)) False hide keep
+    mkEnum name arms derive = TypeObject Data (name, ([("enum", arms)], derive)) False [] []
     check msg got want =
       unless (got == want) $
         fail (msg <> "\n got:  " <> show got <> "\n want: " <> show want)

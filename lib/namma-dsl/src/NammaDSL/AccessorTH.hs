@@ -28,6 +28,7 @@ $( makeAccKeysTH
     beamInstance
     domainInstance
     types
+    hideSecretsMapping
     recordType
     imports
     constraints

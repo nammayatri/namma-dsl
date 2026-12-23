@@ -31,6 +31,7 @@ library
       NammaDSL.Config
       NammaDSL.DSL.Parser.API
       NammaDSL.DSL.Parser.Enum
+      NammaDSL.DSL.Parser.HideSecrets
       NammaDSL.DSL.Parser.Pii
       NammaDSL.DSL.Parser.Storage
       NammaDSL.DSL.Syntax.API
@@ -154,6 +155,7 @@ test-suite namma-dsl-tests
       NammaDSL.Config
       NammaDSL.DSL.Parser.API
       NammaDSL.DSL.Parser.Enum
+      NammaDSL.DSL.Parser.HideSecrets
       NammaDSL.DSL.Parser.Pii
       NammaDSL.DSL.Parser.Storage
       NammaDSL.DSL.Syntax.API

@@ -161,12 +161,16 @@ $(makeLenses ''ApiMigration)
 
 type OverrideDefaultDerive = Bool
 
-data TypeObject = TypeObject RecordType (Text, ([(Text, Text)], [Text])) OverrideDefaultDerive
+-- The last two lists are hideSecrets and forceKeepSecrets. They are not fields.
+data TypeObject = TypeObject RecordType (Text, ([(Text, Text)], [Text])) OverrideDefaultDerive [Text] [Text]
   deriving (Show)
 
 data TypesInfo = TypesInfo
   { _typeImports :: [Text],
-    _types :: [TypeObject]
+    _types :: [TypeObject],
+    -- Left is a type whose HideSecrets instance is already written. Right is
+    -- the audit type of that instance, and it may be the same name.
+    _hideSecretsMapping :: [(Text, Text)]
   }
   deriving (Show)
 
@@ -247,7 +251,7 @@ instance Default ApiState where
   def = ApiState def def
 
 instance Default TypesInfo where
-  def = TypesInfo [] []
+  def = TypesInfo [] [] []
 
 -- instance Default ApiRead where
 --   def = ApiRead "" "" "" "" "" "" [] Nothing UI Nothing
