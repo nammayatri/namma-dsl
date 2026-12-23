@@ -3,14 +3,19 @@ module Main where
 -- import NammaDSL.App
 -- import NammaDSL.DSL.Parser.Storage (SQL_MANIPULATION, sqlCleanedLineParser)
 import Control.Monad (unless)
+import Data.Default (def)
 import Data.List (isInfixOf, isPrefixOf)
 import Data.Maybe (fromMaybe)
 import qualified Data.Set as Set
 import qualified Data.Text as T
 import NammaDSL.Config (ApiKind (..))
 import NammaDSL.DSL.Parser.API (apiParser')
+import NammaDSL.DSL.Parser.Pii (expandNotEncryptedField, isPiiFieldName, isPiiFieldNameWith, notEncryptedPlaintextWarning, plaintextPiiFields)
+import NammaDSL.DSL.Parser.Storage (LegacyPlainColumn (..), defaultEncryptedBeamTypes, defaultEncryptedFromTType, defaultEncryptedToTTypes, encryptExistingBeamError, legacyPlainColumn)
 import NammaDSL.DSL.Syntax.API (ApiRead (..))
+import NammaDSL.DSL.Syntax.Storage (BeamField (..), FieldDef (..), QueryParam (..), TFType (PureT), TableDef, TransformerFunction (..))
 import NammaDSL.Generator.Haskell.ApiTypes (apiTypesUnits)
+import NammaDSL.Generator.Haskell.BeamQueries (generateQueryParams)
 import NammaDSL.Generator.Haskell.Common (ApiSignatureUnit (..), ApiUnit (..), signatureTypeTH)
 import NammaDSL.Lib.Interpreter (flattenInfixChains, interpreter, interpreterRaw, pprint', separateBracedClauses)
 import NammaDSL.Lib.Types (runQ)
@@ -87,6 +92,11 @@ main = do
   checkDashboardAuthCustomDir
   checkWhereIsNotAClause
   compareSingleEndpointPrint
+  checkPiiFieldNames
+  checkNotEncryptedField
+  checkEncryptedColumnDefaults
+  checkEncryptedUpdateSets
+  checkEncryptExisting
 
 compareSingleEndpointPrint :: IO ()
 compareSingleEndpointPrint = do
@@ -219,6 +229,138 @@ checkDashboardAuthCustomDir =
     check msg got want =
       unless (got == want) $
         fail (msg <> "\n got:  " <> got <> "\n want: " <> want)
+
+-- Floor names are a camelCase suffix. Extra names only add to that floor.
+-- A field already in the grandfather set is an old column and is left alone.
+checkPiiFieldNames :: IO ()
+checkPiiFieldNames = do
+  check "panNumber is a floor name" (isPiiFieldName "panNumber") True
+  check "customerMobileNumber ends with mobileNumber" (isPiiFieldName "customerMobileNumber") True
+  check "firstName is a plaintext candidate" (isPiiFieldName "firstName") True
+  check "payoutVpa is a plaintext candidate" (isPiiFieldName "payoutVpa") True
+  check "panImageId does not end with panNumber" (isPiiFieldName "panImageId") False
+  check "mobileCountryCode does not end with mobileNumber" (isPiiFieldName "mobileCountryCode") False
+  check "panNumberHash is the hash column" (isPiiFieldName "panNumberHash") False
+  check "fleetName is not a person name" (isPiiFieldName "fleetName") False
+  check "details is not in the floor" (isPiiFieldName "details") False
+  check "an extra name is not in the floor" (isPiiFieldName "middleName") False
+  check "an extra name matches only when listed" (isPiiFieldNameWith ["middleName"] "middleName") True
+  check "the floor still matches when the extra list is empty" (isPiiFieldNameWith [] "email") True
+  check "new plain Text is rejected" (bad "panNumber" "Text") True
+  check "new Maybe Text is rejected" (bad "email" "Maybe Text") True
+  check "EncryptedHashedField is not plain Text" (bad "panNumber" "Maybe (EncryptedHashedField e Text)") False
+  check "a field already in HEAD is kept" (grandfathered "email" "Maybe Text") False
+  check "extra name rejects new Text" (withExtra "middleName" "Text") True
+  check "extra name does nothing while the list is empty" (bad "middleName" "Text") False
+  check "NotEncryptedField is an allowed PII type" (bad "panNumber" "NotEncryptedField") False
+  check "Maybe NotEncryptedField is an allowed PII type" (bad "email" "Maybe NotEncryptedField") False
+  where
+    bad = violation []
+    withExtra field typ = violation ["middleName"] field typ
+    grandfathered field typ = not (null (plaintextPiiFields [] (Set.singleton ("Person", field)) [("Person", field, typ)]))
+    violation extra field typ = not (null (plaintextPiiFields extra Set.empty [("Person", field, typ)]))
+    check msg got want =
+      unless (got == want) $
+        fail (msg <> "\n got:  " <> show got <> "\n want: " <> show want)
+
+-- NotEncryptedField is a mark. It becomes Text; EncryptedHashedField stays.
+checkNotEncryptedField :: IO ()
+checkNotEncryptedField = do
+  check "mark expands to Text" (expand "NotEncryptedField") ("Text", True)
+  check "Maybe mark expands to Maybe Text" (expand "Maybe NotEncryptedField") ("Maybe Text", True)
+  check "parenthesised mark expands to Maybe (Text)" (expand "Maybe (NotEncryptedField)") ("Maybe (Text)", True)
+  check "EncryptedHashedField is unchanged" (expand "Maybe (EncryptedHashedField e Text)") ("Maybe (EncryptedHashedField e Text)", False)
+  check "plain Text is unchanged" (expand "Text") ("Text", False)
+  check "warning names the table and the field" ("Person.panNumber" `T.isInfixOf` notEncryptedPlaintextWarning "Person" "panNumber") True
+  where
+    expand = expandNotEncryptedField
+    check msg got want =
+      unless (got == want) $
+        fail (msg <> "\n got:  " <> show got <> "\n want: " <> show want)
+
+-- One YAML type line. Strict and Maybe each get their own columns and fromTType.
+checkEncryptedColumnDefaults :: IO ()
+checkEncryptedColumnDefaults = do
+  check "strict columns are Text and DbHash" (defaultEncryptedBeamTypes "EncryptedHashedField e Text") ("Text", "Kernel.External.Encryption.DbHash")
+  check "Maybe columns are Maybe Text and Maybe DbHash" (defaultEncryptedBeamTypes "Maybe (EncryptedHashedField e Text)") ("Maybe Text", "Maybe Kernel.External.Encryption.DbHash")
+  check "strict fromTType uses the constructor" (defaultEncryptedFromTType "EncryptedHashedField e Text" "panNumber") "EncryptedHashed (Encrypted panNumberEncrypted) panNumberHash|E"
+  check "Maybe fromTType uses the applicative form" (defaultEncryptedFromTType "Maybe (EncryptedHashedField e Text)" "panNumber") "EncryptedHashed <$> (Encrypted <$> panNumberEncrypted) <*> panNumberHash|E"
+  where
+    check msg got want =
+      unless (got == want) $
+        fail (msg <> "\n got:  " <> show got <> "\n want: " <> show want)
+
+-- One update parameter becomes Se.Set on both columns, using that column's toTType.
+checkEncryptedUpdateSets :: IO ()
+checkEncryptedUpdateSets = do
+  check "strict update sets use &" (printed "EncryptedHashedField e Text") "[Se.Set Beam.panNumberEncrypted (((panNumber & unEncrypted . encrypted))), Se.Set Beam.panNumberHash ((panNumber & hash))]"
+  check "Maybe update sets use <&>" (printed "Maybe (EncryptedHashedField e Text)") "[Se.Set Beam.panNumberEncrypted (((panNumber <&> unEncrypted . encrypted))), Se.Set Beam.panNumberHash ((panNumber <&> hash))]"
+  where
+    printed haskellType =
+      case generateQueryParams [encryptedField haskellType] [QueryParam "panNumber" haskellType Nothing False] of
+        [expr] -> pprint' (runQ (def :: TableDef) expr)
+        _ -> ""
+    encryptedField haskellType =
+      let (encryptedExpr, hashExpr) = defaultEncryptedToTTypes haskellType "panNumber"
+          (encryptedType, hashType) = defaultEncryptedBeamTypes haskellType
+          column name typ expr =
+            BeamField
+              { bFieldName = name,
+                hFieldType = haskellType,
+                bFieldType = typ,
+                bConstraints = [],
+                bFieldUpdates = [],
+                bSqlType = "",
+                bDefaultVal = Nothing,
+                bfieldExtractor = [],
+                bToTType = Just (TransformerFunction expr PureT True),
+                bIsEncrypted = True
+              }
+       in FieldDef
+            { fieldName = "panNumber",
+              haskellType = haskellType,
+              beamFields =
+                [ column "panNumberEncrypted" encryptedType encryptedExpr,
+                  column "panNumberHash" hashType hashExpr
+                ],
+              fromTType = Nothing,
+              isEncrypted = True,
+              relation = Nothing,
+              relationalTableNameHaskell = Nothing
+            }
+    check msg got want =
+      unless (got == want) $
+        fail (msg <> "\n got:  " <> got <> "\n want: " <> want)
+
+-- encryptExisting keeps the old column. Maybe clears it; strict Text cannot take Nothing.
+checkEncryptExisting :: IO ()
+checkEncryptExisting = do
+  check
+    "Maybe keeps Dec and clears the old column"
+    (legacyPlainColumn "Maybe (EncryptedHashedField e Text)" "gstNumber")
+    LegacyPlainColumn
+      { legacyDecField = "gstNumberDec",
+        legacyDecType = "Maybe Text",
+        legacyColumn = "gstNumber",
+        legacyColumnType = "Maybe Text",
+        legacyClear = Just "Nothing"
+      }
+  check
+    "strict keeps Dec and does not write Nothing"
+    (legacyPlainColumn "EncryptedHashedField e Text" "panNumber")
+    LegacyPlainColumn
+      { legacyDecField = "panNumberDec",
+        legacyDecType = "Text",
+        legacyColumn = "panNumber",
+        legacyColumnType = "Text",
+        legacyClear = Nothing
+      }
+  check "beamFields beside encryptExisting is an error" (encryptExistingBeamError "gstNumber" True) (Just "gstNumber: encryptExisting and beamFields both describe this column")
+  check "encryptExisting without beamFields is accepted" (encryptExistingBeamError "gstNumber" False) Nothing
+  where
+    check msg got want =
+      unless (got == want) $
+        fail (msg <> "\n got:  " <> show got <> "\n want: " <> show want)
 
 -- A tuple is not an operator, so its parentheses stay. The arrow chain on the
 -- right is infixr, so the nested pair goes.

@@ -71,17 +71,11 @@ beamDataType = do
 fieldDefToBeam :: FieldDef -> Writer TH.FieldDec
 fieldDefToBeam hfield = forM_ (beamFields hfield) $ \field -> do
   let bfName = TH.mkName $ bFieldName field
-  let wrapMaybe beamType =
-        if isMaybeType (bFieldType field)
-          then cT "Maybe" ~~ beamType
-          else beamType
+  -- bFieldType already contains Maybe when the column is nullable.
+  -- Wrapping again produced Maybe (Maybe Text) for EncryptedHashedField.
   let wrapBeam t = cT "B.C" ~~ cT "f" ~~ t
   let formattedType = TH.appendT . fromList $ cT <$> words (bFieldType field)
-  if bIsEncrypted field
-    then do
-      TH.fieldDecW bfName (wrapBeam $ wrapMaybe formattedType)
-    else do
-      TH.fieldDecW bfName (wrapBeam formattedType)
+  TH.fieldDecW bfName (wrapBeam formattedType)
 
 primaryKeyToBeam :: Writer CodeUnit
 primaryKeyToBeam = do

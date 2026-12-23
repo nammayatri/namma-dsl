@@ -10,6 +10,7 @@ import Text.RawString.QQ
 $( makeAccKeysTH
      [r|
     fields
+    encryptExisting
     excludedFields
     excludedDefaultQueries
     tableName
