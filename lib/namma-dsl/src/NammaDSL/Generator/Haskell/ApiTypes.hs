@@ -1,18 +1,21 @@
-module NammaDSL.Generator.Haskell.ApiTypes (generateApiTypes, apiTypesUnits, ApiTypesCode (..)) where
+module NammaDSL.Generator.Haskell.ApiTypes (generateApiTypes, apiTypesUnits, previewHaskellTypes, previewHaskellTypesWith, ApiTypesCode (..)) where
 
 import Control.Lens ((^.))
 import Control.Monad (when)
 import Control.Monad.Extra (whenJust)
 import Control.Monad.Reader (ask)
 import Data.Bool (bool)
+import Data.Default (def)
 import Data.Foldable
 import Data.Functor ((<&>))
 import Data.List (isInfixOf, nub)
 import qualified Data.List.NonEmpty as NE
 import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing)
+import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import NammaDSL.Config (ApiKind (..), DefaultImports (..), GenerationType (API_TYPES))
+import NammaDSL.DSL.Parser.HideSecrets (ArmPayload (..), AuditDecl (..), CopyLift, SecretMapping, auditCopyExp, auditDecl, auditName, auditPayload, auditedRequestRoots, hideSecretsCase, hideSecretsExtensions, keptCopies, reachable)
 import NammaDSL.DSL.Syntax.API
 import NammaDSL.DSL.Syntax.Common
 import NammaDSL.Generator.Haskell.Common as Common
@@ -76,7 +79,9 @@ generateApiTypes (DefaultImports qualifiedImp simpleImp _packageImports _) apiRe
     generatorInput =
       GeneratorInput
         { _ghcOptions = ["-Wno-unused-imports"],
-          _extensions = ["StandaloneKindSignatures" | apiReadKind apiRead == DASHBOARD],
+          _extensions =
+            ["StandaloneKindSignatures" | apiReadKind apiRead == DASHBOARD]
+              <> hideSecretsExtensions (input ^. apiTypes . hideSecretsMapping) (auditRoots apiRead input) (input ^. apiTypes . types),
           _moduleNm = apiTypesModuleNm,
           _moduleExports = Nothing,
           _simpleImports = packageOverride allSimpleImports,
@@ -120,7 +125,7 @@ generateApiTypes (DefaultImports qualifiedImp simpleImp _packageImports _) apiRe
     allSimpleImports :: [String]
     allSimpleImports =
       [ imp
-        | imp <- mkDefaultImports <> simpleImp,
+        | imp <- mkDefaultImports <> simpleImp <> hideSecretsOpenImports,
           isApiTreeClientGenerated apiRead || imp /= "Servant.Client"
       ]
 
@@ -167,8 +172,32 @@ generateApiTypes (DefaultImports qualifiedImp simpleImp _packageImports _) apiRe
       (["Data.Aeson" | apiReadKind apiRead == DASHBOARD && length (input ^. apis) == 1])
 
     hideSecretsImports :: [String]
-    hideSecretsImports = do
-      ["Kernel.Types.HideSecrets" | apiReadKind apiRead == DASHBOARD && any isHideSecretsInstanceDerived (input ^. apiTypes ^. types)]
+    hideSecretsImports =
+      ["Kernel.Types.HideSecrets" | any emitsHideSecrets (input ^. apiTypes ^. types)]
+
+    -- The associated-type equation cannot use a qualified name. The qualified
+    -- import stays for the instance head; this one brings ReqWithoutSecrets
+    -- into scope. An identity instance writes no equation, so it does not
+    -- need the open import.
+    hideSecretsOpenImports :: [String]
+    hideSecretsOpenImports =
+      ["Kernel.Types.HideSecrets" | any writesReqWithoutSecrets (input ^. apiTypes ^. types)]
+
+    reachedNames :: Set.Set Text
+    reachedNames = reachable (input ^. apiTypes . hideSecretsMapping) (input ^. apiTypes . types) (auditRoots apiRead input)
+
+    emitsHideSecrets :: TypeObject -> Bool
+    emitsHideSecrets typeObj = typeName typeObj `Set.member` reachedNames
+
+    writesReqWithoutSecrets :: TypeObject -> Bool
+    writesReqWithoutSecrets typeObj =
+      emitsHideSecrets typeObj
+        && case auditDecl (input ^. apiTypes . hideSecretsMapping) (input ^. apiTypes ^. types) typeObj of
+          AuditIdentity -> False
+          _ -> True
+
+    typeName :: TypeObject -> Text
+    typeName (TypeObject _ (name, _) _ _ _) = name
 
 mkCodeBody :: ApiRead -> ApisM ()
 mkCodeBody apiRead = do
@@ -184,7 +213,7 @@ apiTypesUnits apiRead = do
   -- generator off those three are not emitted. Turning API_TREE_CLIENT back on
   -- restores the old shape.
   let emitClientTree = isApiTreeClientGenerated apiRead
-  generateHaskellTypes (input ^. apiTypes . types)
+  generateHaskellTypes (input ^. apiTypes . hideSecretsMapping) (reachable (input ^. apiTypes . hideSecretsMapping) (input ^. apiTypes . types) (auditRoots apiRead input)) (input ^. apiTypes . types)
   when (apiReadKind apiRead == DASHBOARD) $ do
     when emitClientTree $
       generateAPITypeHelper API_TYPES apiRead
@@ -194,8 +223,13 @@ apiTypesUnits apiRead = do
       generateMkClientsType
     generateUserActionType
 
-isHideSecretsInstanceDerived :: TypeObject -> Bool
-isHideSecretsInstanceDerived (TypeObject _ (_, (_, derive)) _) = "'HideSecrets" `elem` derive
+auditRoots :: ApiRead -> Apis -> [Text]
+auditRoots apiRead input
+  | apiReadKind apiRead == DASHBOARD = auditedRequestRoots (input ^. apis)
+  | otherwise = []
+
+typeObjectName :: TypeObject -> Text
+typeObjectName (TypeObject _ (name, _) _ _ _) = name
 
 getDerivingStrategy :: Text -> TH.DerivStrategy
 getDerivingStrategy derive = do
@@ -206,21 +240,28 @@ getDerivingStrategy derive = do
     else TH.AnyclassStrategy
 
 isHttpInstanceDerived :: TypeObject -> Bool
-isHttpInstanceDerived (TypeObject _ (_, (_, derive)) _) = "HttpInstance" `elem` derive
+isHttpInstanceDerived (TypeObject _ (_, (_, derive)) _ _ _) = "HttpInstance" `elem` derive
 
 isHttpInstanceImportRequired :: [TypeObject] -> Bool
 isHttpInstanceImportRequired = any isHttpInstanceDerived
 
-generateHaskellTypes :: [TypeObject] -> Writer CodeUnit
-generateHaskellTypes = traverse_ processType
-  where
-    processType :: TypeObject -> Writer CodeUnit
-    processType typeObj@(TypeObject _ (_, (fields, _)) _) = case fields of
-      [("enum", values)] -> generateEnum typeObj values
-      _ -> generateDataStructure typeObj
+previewHaskellTypes :: [TypeObject] -> String
+previewHaskellTypes typeObjects = previewHaskellTypesWith [] (map typeObjectName typeObjects) typeObjects
 
-    generateEnum :: TypeObject -> Text -> Writer CodeUnit
-    generateEnum typeObj@(TypeObject recType (typeName, _) overrideDefaultDerive) values = do
+previewHaskellTypesWith :: SecretMapping -> [Text] -> [TypeObject] -> String
+previewHaskellTypesWith mapping roots typeObjects =
+  fromMaybe "" $ interpreter (def :: Apis) (generateHaskellTypes mapping (reachable mapping typeObjects roots) typeObjects)
+
+generateHaskellTypes :: SecretMapping -> Set.Set Text -> [TypeObject] -> Writer CodeUnit
+generateHaskellTypes mapping reached typeObjects = traverse_ (processType typeObjects) typeObjects
+  where
+    processType :: [TypeObject] -> TypeObject -> Writer CodeUnit
+    processType allTypes typeObj@(TypeObject _ (_, (fields, _)) _ _ _) = case fields of
+      [("enum", values)] -> generateEnum allTypes typeObj values
+      _ -> generateDataStructure allTypes typeObj
+
+    generateEnum :: [TypeObject] -> TypeObject -> Text -> Writer CodeUnit
+    generateEnum allTypes typeObj@(TypeObject recType (typeName, _) overrideDefaultDerive _ _) values = do
       let enumValues = T.splitOn "," values -- TODO move to parsing
       let thTypeName = vE $ "''" <> T.unpack typeName
       TH.decW . pure $ do
@@ -233,7 +274,7 @@ generateHaskellTypes = traverse_ processType
           NewType -> error "Generate haskell domain types: expected Data but got NewType" -- can be newtype here?
           Data -> TH.DataD [] (mkNameT typeName) [] Nothing (enumValues <&> (\enumValue -> TH.NormalC (mkNameT enumValue) [])) $ catMaybes [stockDerives, anyclassDerives]
           Type -> error "Generate haskell domain types: expected Data but got Type"
-      generateHideSecretsDefaultInstance typeObj
+      generateHideSecretsInstance allTypes typeObj
       when (isHttpInstanceDerived typeObj) $
         TH.spliceW $ vE "mkHttpInstancesForEnum" ~* thTypeName
 
@@ -242,7 +283,7 @@ generateHaskellTypes = traverse_ processType
     mkDerivClause strategy names = Just $ TH.DerivClause (Just strategy) (TH.ConT <$> names)
 
     addRestDerivations :: TH.DerivStrategy -> TypeObject -> [TH.Name]
-    addRestDerivations strategy (TypeObject _ (_, (_, derivations)) _) =
+    addRestDerivations strategy (TypeObject _ (_, (_, derivations)) _ _ _) =
       map (mkNameT . toInstanceName) $
         filter ((== strategy) . getDerivingStrategy) $
           filter (not . T.isPrefixOf "'") derivations
@@ -251,8 +292,8 @@ generateHaskellTypes = traverse_ processType
       "HttpInstance" -> "Kernel.Prelude.ToParamSchema"
       val -> val
 
-    generateDataStructure :: TypeObject -> Writer CodeUnit
-    generateDataStructure typeObj@(TypeObject recType (typeName, (fields, _)) overrideDefaultDerive) = do
+    generateDataStructure :: [TypeObject] -> TypeObject -> Writer CodeUnit
+    generateDataStructure allTypes typeObj@(TypeObject recType (typeName, (fields, _)) overrideDefaultDerive _ _) = do
       TH.decW . pure $ do
         let defaultStockDerives = bool ["Generic"] [] overrideDefaultDerive
         let stockDerives = mkDerivClause TH.StockStrategy $ defaultStockDerives <> addRestDerivations TH.StockStrategy typeObj
@@ -271,14 +312,72 @@ generateHaskellTypes = traverse_ processType
           Type -> case fields of -- FIXME refactor this in more type safe way
             [("type", t)] -> TH.TySynD (mkNameT typeName) [] (TH.ConT $ mkNameT t)
             _ -> error "Generate data structure: Type synonym definition should contain single \"type\" field"
-      generateHideSecretsDefaultInstance typeObj
+      generateHideSecretsInstance allTypes typeObj
 
-    generateHideSecretsDefaultInstance :: TypeObject -> Writer CodeUnit
-    generateHideSecretsDefaultInstance typeObj@(TypeObject _ (typeName, (_, _)) _) =
-      when (isHideSecretsInstanceDerived typeObj) $
-        instanceDW emptyContext (cT "Kernel.Types.HideSecrets.HideSecrets" ~~ cT (T.unpack typeName)) $
-          TH.funDW "hideSecrets" $
-            TH.clauseW [] $ TH.normalB (vE "Kernel.Prelude.identity")
+    -- The request type is unchanged. Only the audit copy drops fields.
+    generateHideSecretsInstance :: [TypeObject] -> TypeObject -> Writer CodeUnit
+    generateHideSecretsInstance allTypes typeObj@(TypeObject recType (typeName, _) _ _ _) =
+      when (recType /= Type && typeName `Set.member` reached) $
+        case auditDecl mapping allTypes typeObj of
+          AuditIdentity -> identityInstance typeName
+          AuditRecord auditType kept -> do
+            let copies = keptCopies mapping allTypes typeObj
+            auditData auditType [TH.RecC (mkNameT auditType) (copies <&> \(field, fieldType, _) -> (mkNameT field, defaultBang, TH.ConT $ mkNameT fieldType)) | not (null kept)]
+            strippingInstance typeName auditType copies
+          AuditSum auditType arms -> do
+            auditData auditType (auditConstructor <$> arms)
+            sumInstance typeName auditType arms
+      where
+        auditData :: Text -> [TH.Con] -> Writer CodeUnit
+        auditData auditType constructors = do
+          let cons =
+                if null constructors
+                  then [TH.NormalC (mkNameT auditType) []]
+                  else constructors
+          TH.decW . pure $
+            TH.DataD [] (mkNameT auditType) [] Nothing cons $
+              catMaybes [mkDerivClause TH.StockStrategy ["Generic"], mkDerivClause TH.AnyclassStrategy ["ToJSON"]]
+
+        auditConstructor :: (Text, ArmPayload) -> TH.Con
+        auditConstructor (constructor, ArmNone) =
+          TH.NormalC (mkNameT (auditName constructor)) []
+        auditConstructor (constructor, payload) =
+          let (fieldType, _) = auditPayload mapping allTypes payload
+           in TH.NormalC (mkNameT (auditName constructor)) [(defaultBang, TH.ConT $ mkNameT fieldType)]
+
+        identityInstance :: Text -> Writer CodeUnit
+        identityInstance name =
+          instanceDW emptyContext (cT "Kernel.Types.HideSecrets.HideSecrets" ~~ cT (T.unpack name)) $
+            TH.funDW "hideSecrets" $
+              TH.clauseW [] $ TH.normalB (vE "Kernel.Prelude.identity")
+
+        strippingInstance :: Text -> Text -> [(Text, Text, CopyLift)] -> Writer CodeUnit
+        strippingInstance name auditType copies =
+          instanceDW emptyContext (cT "Kernel.Types.HideSecrets.HideSecrets" ~~ cT (T.unpack name)) $ do
+            TH.tySynInstDW $
+              TH.tySynEqn
+                Nothing
+                (cT "ReqWithoutSecrets" ~~ cT (T.unpack name))
+                (cT (T.unpack auditType))
+            TH.funDW "hideSecrets" $
+              TH.clauseW [if null copies then TH.wildP else TH.wildRecordsP (T.unpack name)] $
+                TH.normalB
+                  ( if null copies
+                      then TH.cE (T.unpack auditType)
+                      else vE (auditCopyExp auditType [(field, lift) | (field, _, lift) <- copies])
+                  )
+
+        sumInstance :: Text -> Text -> [(Text, ArmPayload)] -> Writer CodeUnit
+        sumInstance name auditType arms =
+          instanceDW emptyContext (cT "Kernel.Types.HideSecrets.HideSecrets" ~~ cT (T.unpack name)) $ do
+            TH.tySynInstDW $
+              TH.tySynEqn
+                Nothing
+                (cT "ReqWithoutSecrets" ~~ cT (T.unpack name))
+                (cT (T.unpack auditType))
+            TH.funDW "hideSecrets" $
+              TH.clauseW [TH.vP "req"] $
+                TH.normalB (TH.rawE (hideSecretsCase mapping allTypes arms))
 
 -- used in dashboard common apis
 generateServantApiType :: ApiRead -> ApiTT -> Writer CodeUnit

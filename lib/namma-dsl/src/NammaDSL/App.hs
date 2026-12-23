@@ -16,6 +16,7 @@ import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
 import NammaDSL.Config
 import NammaDSL.DSL.Parser.API
+import NammaDSL.DSL.Parser.HideSecrets (auditedRequestRoots, checkHideSecrets)
 import NammaDSL.DSL.Parser.Pii (checkPlaintextPii)
 import NammaDSL.DSL.Parser.Storage
 import NammaDSL.DSL.Syntax.API
@@ -103,6 +104,19 @@ runApiGenerator configPath yamlPath = do
     fileState <- getFileState yamlPath
     when (fileState `elem` [NEW, CHANGED]) $ checkTextFieldsDeclared yamlPath
   (apiDef, apiDefApiTypes) <- apiParser' apiRead yamlPath
+  let hideSecretsRoots =
+        if apiReadKind apiRead == DASHBOARD
+          then auditedRequestRoots (apiDefApiTypes ^. apis)
+          else []
+      hideSecretsErrors =
+        checkHideSecrets
+          (T.pack <$> config ^. storageConfig . extraPiiFieldNames)
+          (apiDefApiTypes ^. apiTypes . hideSecretsMapping)
+          hideSecretsRoots
+          (apiDefApiTypes ^. apiTypes . NammaDSL.DSL.Syntax.API.types)
+  unless (null hideSecretsErrors) $
+    error $
+      yamlPath <> ":\n" <> unlines hideSecretsErrors
   let when' = \(t, f) -> when (elem t (config ^. generate)) $ f config apiRead (if t == API_TYPES then apiDefApiTypes else apiDef)
   mapM_
     when'
