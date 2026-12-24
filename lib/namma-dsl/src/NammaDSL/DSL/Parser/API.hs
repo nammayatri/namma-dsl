@@ -32,6 +32,9 @@ import qualified Data.Yaml as Yaml
 import NammaDSL.AccessorTH
 import NammaDSL.Config (ApiKind (..), ApiMigration (..))
 import NammaDSL.DSL.Parser.Enum (readEnum)
+import qualified NammaDSL.DSL.Spec as Spec
+import qualified NammaDSL.DSL.Spec.Parser as SpecParser
+import qualified NammaDSL.DSL.Spec.Utils as SpecUtils
 import NammaDSL.DSL.Syntax.API
 import NammaDSL.DSL.Syntax.Common
 import NammaDSL.Utils (valueToString)
@@ -43,6 +46,7 @@ import Prelude
 -- FIXME Parser should not depend from generator type. Making types qualified should be separated from parsing
 parseApis' :: ParserGeneratorType -> ApiParserM ()
 parseApis' generatorType = do
+  parseSpecImports'
   parseModule'
   parseApiPrefix'
   parseTypes' generatorType
@@ -57,6 +61,11 @@ getDefaultImportModule :: ParserGeneratorType -> ApiParserM (Maybe String)
 getDefaultImportModule = \case
   OTHER_PARSER -> Just <$> asks apiTypesImportPrefix
   API_TYPES_PARSER -> pure Nothing
+
+parseSpecImports' :: ApiParserM ()
+parseSpecImports' = do
+  obj <- gets (^. extraParseInfo . yamlObj)
+  modify $ \s -> s & apisRes . specImports .~ SpecParser.parseSpecImports obj
 
 parseModule' :: ApiParserM ()
 parseModule' = do
@@ -84,9 +93,10 @@ parseTypes' generatorType = do
   moduleName <- gets (^. apisRes . moduleName)
   defaultImportModule <- getDefaultImportModule generatorType
   defaultTypeImportMap <- asks apiDefaultTypeImportMapper
+  specImports <- gets (^. apisRes . specImports)
   let parsedTypeObjects = typesToTypeObject (obj ^? ix acc_types . _Value)
       parsedTypesDataNames' = map (\(TypeObject _ (nm, _) _ _ _) -> T.unpack nm) parsedTypeObjects
-      parsedTypeData = makeQualifiedTypesInTypes defaultTypeImportMap moduleName (T.pack <$> defaultImportModule) parsedTypeObjects obj
+      parsedTypeData = makeQualifiedTypesInTypes defaultTypeImportMap moduleName (T.pack <$> defaultImportModule) parsedTypeObjects specImports
       mapping = readHideSecretsMapping (obj ^? ix acc_hideSecretsMapping . _Value)
   modify $ \s ->
     s
@@ -125,7 +135,9 @@ parseAllApis' = do
             Just other -> error $ "Unknown apiType: " <> T.unpack other <> " (supported: WEBHOOK)"
           endpoint =
             (if isWebhookApi then (UnitPath "webhook" :) else id) $
-              parseEndpoint params $ fromMaybe (error "Endpoint not found !") $ preview (ix acc_endpoint . _String) obj
+              parseEndpoint params $
+                fromMaybe (error "Endpoint not found !") $
+                  preview (ix acc_endpoint . _String) obj
           auth = getAuthType <$> preview (ix acc_auth . _String) obj
 
           req = parseRequest obj
@@ -299,12 +311,12 @@ apiParser' apiRead filepath = do
 
 makeApiTTPartsQualified' :: ParserGeneratorType -> ApiParserM ()
 makeApiTTPartsQualified' generatorType = do
-  obj <- gets (^. extraParseInfo . yamlObj)
   defaultImportModule <- getDefaultImportModule generatorType
   defaultTypeImportMap <- asks apiDefaultTypeImportMapper
   moduleName <- gets (^. apisRes . moduleName)
   parsedTypeDataNames <- gets (^. extraParseInfo . parsedTypesDataNames)
-  let mkQualified = T.pack . U.makeTypeQualified defaultTypeImportMap (Just $ T.unpack moduleName) (Just parsedTypeDataNames) Nothing defaultImportModule obj . T.unpack
+  specImports <- gets (^. apisRes . specImports)
+  let mkQualified = T.pack . qualifyFromSpecImports defaultTypeImportMap (Just $ T.unpack moduleName) (Just parsedTypeDataNames) Nothing defaultImportModule specImports . T.unpack
       mkQApiMultipart (ApiMultipart t1) = ApiMultipart (mkQualified t1)
       mkQApiReq (ApiReq t1 t2) = ApiReq (mkQualified t1) t2
       mkQApiRes (ApiRes t1 t2) = ApiRes (mkQualified t1) t2
@@ -323,8 +335,8 @@ makeApiTTPartsQualified' generatorType = do
   modify $ \s -> s & apisRes . apis . traverse %~ mkQUrlApiTT
   modify $ \s -> s & apisRes . apis . traverse . apiHelperApi . _Just . getHelperAPI %~ mkQUrlApiTT
 
-makeQualifiedTypesInTypes :: [(String, String)] -> Text -> Maybe Text -> [TypeObject] -> Object -> [TypeObject]
-makeQualifiedTypesInTypes defaultTypeImportMap moduleName defaultTypeImportModule input obj =
+makeQualifiedTypesInTypes :: [(String, String)] -> Text -> Maybe Text -> [TypeObject] -> Spec.SpecImports -> [TypeObject]
+makeQualifiedTypesInTypes defaultTypeImportMap moduleName defaultTypeImportModule input specImports =
   map
     ( \(TypeObject rt (x, (y, z)) overrideDerives hide keep) ->
         TypeObject
@@ -335,7 +347,7 @@ makeQualifiedTypesInTypes defaultTypeImportMap moduleName defaultTypeImportModul
                     ( a,
                       if a == "enum"
                         then mkEnumTypeQualified dataNames defaultTypeImportModule b
-                        else T.pack $ U.makeTypeQualified defaultTypeImportMap (Just $ T.unpack moduleName) (Just dataNames) Nothing (T.unpack <$> defaultTypeImportModule) obj (T.unpack (unmarkText b))
+                        else T.pack $ qualifyFromSpecImports defaultTypeImportMap (Just $ T.unpack moduleName) (Just dataNames) Nothing (T.unpack <$> defaultTypeImportModule) specImports (T.unpack (unmarkText b))
                     )
                 )
                 y,
@@ -352,7 +364,12 @@ makeQualifiedTypesInTypes defaultTypeImportMap moduleName defaultTypeImportModul
     mkEnumTypeQualified :: [String] -> Maybe Text -> Text -> Text
     mkEnumTypeQualified excluded defaultTypeImportModule enumTp =
       let individualEnums = T.strip <$> T.splitOn "," enumTp
-       in T.intercalate "," $ map (uncurry (<>) . second (T.pack . U.makeTypeQualified defaultTypeImportMap (Just $ T.unpack moduleName) (Just excluded) Nothing (T.unpack <$> defaultTypeImportModule) obj . T.unpack) . T.breakOn " ") individualEnums
+       in T.intercalate "," $ map (uncurry (<>) . second (T.pack . qualifyFromSpecImports defaultTypeImportMap (Just $ T.unpack moduleName) (Just excluded) Nothing (T.unpack <$> defaultTypeImportModule) specImports . T.unpack) . T.breakOn " ") individualEnums
+
+qualifyFromSpecImports :: [(String, String)] -> Maybe String -> Maybe [String] -> Maybe [String] -> Maybe String -> Spec.SpecImports -> String -> String
+qualifyFromSpecImports defaultTypeImport moduleName excludedList dList defaultImportModule specImports =
+  U.makeTypeQualifiedLookup defaultTypeImport moduleName excludedList dList defaultImportModule $ \tk ->
+    T.unpack <$> SpecUtils.lookupImport specImports (T.pack tk)
 
 extractComplexTypeImports :: Apis -> [Text]
 extractComplexTypeImports api = figureOutImports (concatMap figureOutImports' (api ^. apiTypes . types))
@@ -555,26 +572,32 @@ checkTextFieldsDeclared filepath = do
           listed = concatMap (\(tp, field) -> "  " <> T.unpack tp <> "." <> T.unpack field <> "\n")
       unless (null nullTyped) $
         error $
-          filepath <> ": the type of these fields is null:\n"
+          filepath
+            <> ": the type of these fields is null:\n"
             <> listed nullTyped
             <> "This usually means a YAML tag like `!Text` was written without quotes — "
             <> "the YAML parser strips the tag and leaves the value as null, dropping the type. "
             <> "Quote it: \"!Text\", \"Maybe !Text\" or \"[!Text]\""
       unless (null wrongMarks) $
         error $
-          filepath <> ": these fields put ! in front of a type that is not Text:\n"
+          filepath
+            <> ": these fields put ! in front of a type that is not Text:\n"
             <> listed wrongMarks
             <> "Only Text takes the mark (\"!Text\", \"Maybe !Text\"); drop it from any other type."
       unless (null translatedInRequest) $
         error $
-          filepath <> ": these fields of a type that a request takes are " <> translatedTextType <> ":\n"
+          filepath
+            <> ": these fields of a type that a request takes are "
+            <> translatedTextType
+            <> ":\n"
             <> listed translatedInRequest
             <> translatedTextType
             <> " is text the backend returns, so a request cannot take it. Use Text in these fields. "
             <> "If a response returns the same type, give the request its own type."
       unless (null unmarked) $
         error $
-          filepath <> ": a type that a response returns cannot have plain Text fields:\n"
+          filepath
+            <> ": a type that a response returns cannot have plain Text fields:\n"
             <> listed unmarked
             <> "Choose one of the two for each field.\n"
             <> "If it is translatable text (for example a title, message, label or description), use the type "

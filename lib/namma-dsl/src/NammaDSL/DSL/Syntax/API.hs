@@ -13,6 +13,7 @@ import Data.Set (Set)
 import Data.Text (Text)
 import GHC.Generics (Generic)
 import NammaDSL.Config (ApiKind (..), ApiMigration, GenerationType)
+import qualified NammaDSL.DSL.Spec as Spec
 import NammaDSL.DSL.Syntax.Common
 import NammaDSL.GeneratorCore
 import Text.Read (readEither)
@@ -182,6 +183,7 @@ data Apis = Apis
     _helperApiPrefix :: Maybe Text,
     _apis :: [ApiTT],
     _imports :: [Text],
+    _specImports :: Spec.SpecImports,
     _importPackageOverrides :: Map String String,
     _apiTypes :: TypesInfo,
     _extraOperations :: [ExtraOperations]
@@ -257,7 +259,7 @@ instance Default TypesInfo where
 --   def = ApiRead "" "" "" "" "" "" [] Nothing UI Nothing
 
 instance Default Apis where
-  def = Apis "" Nothing Nothing [] [] mempty def []
+  def = Apis "" Nothing Nothing [] [] def mempty def []
 
 type ApiParserM = ParserM ApiRead ApiState
 

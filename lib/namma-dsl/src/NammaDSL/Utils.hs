@@ -9,9 +9,9 @@ import Control.Lens ((^.))
 import Control.Lens.Combinators
 import Control.Monad.Extra (concatMapM)
 import Data.Aeson
-import Data.Aeson.Key (fromString, fromText, toString)
+import Data.Aeson.Key (fromText, toString)
 import qualified Data.Aeson.KeyMap as KM
-import Data.Aeson.Lens (key, _Value)
+import Data.Aeson.Lens (_Value)
 import Data.Bool (bool)
 import Data.Char (isLower, toLower, toUpper)
 import Data.List (find, intercalate, nub)
@@ -122,15 +122,7 @@ getFieldRelationAndHaskellType str' = do
         [_, _, third, fourth] -> third == fourth
         _ -> False
 
--- makeTypeQualified (Maybe Module name)
-makeTypeQualified :: [(String, String)] -> Maybe String -> Maybe [String] -> Maybe [String] -> Maybe String -> Object -> String -> String
-makeTypeQualified defaultTypeImport moduleName excludedList dList defaultImportModule obj =
-  makeTypeQualifiedLookup defaultTypeImport moduleName excludedList dList defaultImportModule $ \tk ->
-    case preview (ix "imports" . key (fromString tk) . _String) obj of
-      Just t -> Just t
-      Nothing -> find ((== tk) . fst) defaultTypeImport >>= pure . snd
-
--- | Same qualification, with the import map already parsed.
+-- | Qualify a type string. The import map is already parsed as SpecImports.
 makeTypeQualifiedLookup :: [(String, String)] -> Maybe String -> Maybe [String] -> Maybe [String] -> Maybe String -> (String -> Maybe String) -> String -> String
 makeTypeQualifiedLookup defaultTypeImport moduleName excludedList dList defaultImportModule lookupImport str' = concatMap replaceOrKeep (split (whenElt (`elem` typeDelimiter)) str) <> opt
   where

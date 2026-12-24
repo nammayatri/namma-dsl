@@ -11,10 +11,12 @@
 -- * "NammaDSL.DSL.Spec.Utils" — operations on an already parsed Spec
 -- * "NammaDSL.DSL.Spec.Conversion" — Spec into the current TableDef \/ Apis
 --
--- 'SpecImport' and 'SpecImports' are wired: Storage imports this module
--- qualified as @Spec@ and keeps the YAML map on
--- 'NammaDSL.DSL.Syntax.Storage.TableDef'. Generators still read
--- 'NammaDSL.DSL.Syntax.Storage.TableDef.imports' as a module list.
+-- 'SpecImport' and 'SpecImports' are wired: Storage and API import this
+-- module qualified as @Spec@ and keep the YAML map on
+-- 'NammaDSL.DSL.Syntax.Storage.TableDef' and
+-- 'NammaDSL.DSL.Syntax.API.Apis'. Generators still read
+-- 'NammaDSL.DSL.Syntax.Storage.TableDef.imports' and
+-- 'NammaDSL.DSL.Syntax.API.Apis.imports' as a module list.
 -- Most other types stay commented out so the file still shows the full
 -- shape.
 --
@@ -40,8 +42,8 @@
 --    the parser does not fill them, the generator does not read them.
 -- 2. Wire the three leaves that pay off now: 'SpecImports', 'SpecType',
 --    'SpecEnumArm' \/ 'SpecTypeDecl'. 'SpecImports' is wired: Storage
---    reads the YAML map through this type. 'SpecType' and enum stay
---    commented.
+--    and API read the YAML map through this type. 'SpecType' and enum
+--    stay commented.
 -- 3. Build 'SpecTable' from Storage YAML. Conversion prints the current
 --    'TableDef': qualified type strings, a module list, a comma-separated
 --    enum string. Generators still read 'TableDef'.
