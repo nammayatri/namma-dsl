@@ -355,21 +355,21 @@ checkEncryptedUpdateSets = do
 checkEncryptExisting :: IO ()
 checkEncryptExisting = do
   check
-    "Maybe domain type is the qualified fallback field"
-    (fallbackDomainType "Maybe (EncryptedHashedWithFallbackField e Text)")
-    "Maybe (Tools.Encryption.EncryptedHashedWithFallbackField e Text)"
+    "Maybe domain type keeps the spec import"
+    (fallbackDomainType "Maybe (Kernel.External.Encryption.WithFallback.EncryptedHashedWithFallbackField e Text)")
+    "Maybe (Kernel.External.Encryption.WithFallback.EncryptedHashedWithFallbackField e Text)"
   check
     "already qualified fallback type stays qualified"
-    (fallbackDomainType "Maybe (Tools.Encryption.EncryptedHashedWithFallbackField e Text)")
-    "Maybe (Tools.Encryption.EncryptedHashedWithFallbackField e Text)"
+    (fallbackDomainType "Maybe (Kernel.External.Encryption.WithFallback.EncryptedHashedWithFallbackField e Text)")
+    "Maybe (Kernel.External.Encryption.WithFallback.EncryptedHashedWithFallbackField e Text)"
   check
     "Maybe fromTType reads encrypted, hash, and leftover"
-    (defaultFallbackFromTType "Maybe (EncryptedHashedWithFallbackField e Text)" "certificateNumber")
-    "Tools.Encryption.fromTTypeMbEncryptedHashedWithFallback certificateNumberEncrypted certificateNumberHash certificateNumber|E"
+    (defaultFallbackFromTType "Maybe (Kernel.External.Encryption.WithFallback.EncryptedHashedWithFallbackField e Text)" "certificateNumber")
+    "Kernel.External.Encryption.WithFallback.fromTTypeMbEncryptedHashedWithFallback certificateNumberEncrypted certificateNumberHash certificateNumber|E"
   check
     "Strict fromTType binds the InternalError helper"
-    (defaultFallbackFromTType "EncryptedHashedWithFallbackField e Text" "email")
-    "Tools.Encryption.fromTTypeEncryptedHashedWithFallback emailEncrypted emailHash email|ME"
+    (defaultFallbackFromTType "Kernel.External.Encryption.WithFallback.EncryptedHashedWithFallbackField e Text" "email")
+    "Kernel.External.Encryption.WithFallback.fromTTypeEncryptedHashedWithFallback emailEncrypted emailHash email|ME"
   check "beamFields beside encryptExisting is an error" (encryptExistingBeamError "gstNumber" True) (Just "gstNumber: encryptExisting and beamFields both describe this column")
   check "encryptExisting without beamFields is accepted" (encryptExistingBeamError "gstNumber" False) Nothing
   check "strict Text fallback field is accepted" (encryptExistingTypeError "email" "EncryptedHashedWithFallbackField e Text") Nothing
@@ -377,11 +377,11 @@ checkEncryptExisting = do
   check "Maybe Text fallback field is accepted" (encryptExistingTypeError "certificateNumber" "Maybe (EncryptedHashedWithFallbackField e Text)") Nothing
   check
     "qualified Text fallback field is accepted"
-    (encryptExistingTypeError "email" "Tools.Encryption.EncryptedHashedWithFallbackField e Kernel.Prelude.Text")
+    (encryptExistingTypeError "email" "Kernel.External.Encryption.WithFallback.EncryptedHashedWithFallbackField e Kernel.Prelude.Text")
     Nothing
   check
     "qualified Maybe Text fallback field is accepted"
-    (encryptExistingTypeError "certificateNumber" "Kernel.Prelude.Maybe (Tools.Encryption.EncryptedHashedWithFallbackField e Kernel.Prelude.Text)")
+    (encryptExistingTypeError "certificateNumber" "Kernel.Prelude.Maybe (Kernel.External.Encryption.WithFallback.EncryptedHashedWithFallbackField e Kernel.Prelude.Text)")
     Nothing
   check
     "EncryptedHashedField is rejected for encryptExisting"
@@ -412,7 +412,7 @@ checkEncryptExisting = do
     (legacyDecQueryParamError ["certificateNumber"] [encryptedField] [QueryParam "certificateNumber" maybeType Nothing False])
     Nothing
   where
-    maybeType = "Maybe (EncryptedHashedWithFallbackField e Text)"
+    maybeType = "Maybe (Kernel.External.Encryption.WithFallback.EncryptedHashedWithFallbackField e Text)"
     fallbackField =
       FieldDef
         { fieldName = "certificateNumber",
@@ -440,8 +440,8 @@ checkEncryptExistingUpdateSets = do
     (printed [strictFallback] [QueryParam "panNumber" strictFallbackType Nothing False])
     "[Se.Set Beam.panNumberEncrypted panNumberEncrypted, Se.Set Beam.panNumberHash panNumberHash, Se.Set Beam.panNumber panNumberPlain]"
   where
-    fallbackType = fallbackDomainType "Maybe (EncryptedHashedWithFallbackField e Text)"
-    strictFallbackType = fallbackDomainType "EncryptedHashedWithFallbackField e Text"
+    fallbackType = fallbackDomainType "Maybe (Kernel.External.Encryption.WithFallback.EncryptedHashedWithFallbackField e Text)"
+    strictFallbackType = fallbackDomainType "Kernel.External.Encryption.WithFallback.EncryptedHashedWithFallbackField e Text"
     printed fields params =
       case generateQueryParams fields params of
         [expr] -> pprint' (runQ (def :: TableDef) expr)
@@ -485,14 +485,14 @@ checkEncryptExistingCreate = do
   check
     "Maybe encryptExisting create maps forceEncrypt over tbl.field"
     (printed maybeFallback)
-    "certificateNumber <- mapM Tools.Encryption.forceEncrypt tbl.certificateNumber"
+    "certificateNumber <- mapM Kernel.External.Encryption.WithFallback.forceEncrypt tbl.certificateNumber"
   check
     "strict encryptExisting create encrypts tbl.field"
     (printed strictFallback)
-    "email <- Tools.Encryption.forceEncrypt tbl.email"
+    "email <- Kernel.External.Encryption.WithFallback.forceEncrypt tbl.email"
   where
-    fallbackType = fallbackDomainType "Maybe (EncryptedHashedWithFallbackField e Text)"
-    strictFallbackType = fallbackDomainType "EncryptedHashedWithFallbackField e Text"
+    fallbackType = fallbackDomainType "Maybe (Kernel.External.Encryption.WithFallback.EncryptedHashedWithFallbackField e Text)"
+    strictFallbackType = fallbackDomainType "Kernel.External.Encryption.WithFallback.EncryptedHashedWithFallbackField e Text"
     maybeFallback = fallbackField "certificateNumber" fallbackType
     strictFallback = fallbackField "email" strictFallbackType
     printed field =
@@ -568,8 +568,8 @@ checkEncryptExistingFind = do
     (printedBeam emailField "emailHash")
     "Se.Is Beam.emailHash $ Se.Eq emailHashBeam"
   where
-    fallbackType = fallbackDomainType "EncryptedHashedWithFallbackField e Text"
-    maybeFallbackType = fallbackDomainType "Maybe (EncryptedHashedWithFallbackField e Text)"
+    fallbackType = fallbackDomainType "Kernel.External.Encryption.WithFallback.EncryptedHashedWithFallbackField e Text"
+    maybeFallbackType = fallbackDomainType "Maybe (Kernel.External.Encryption.WithFallback.EncryptedHashedWithFallbackField e Text)"
     printed field name =
       case generateClause [field] False (Leaf (QueryParam name "Kernel.Prelude.Text" Nothing False, Just Eq)) of
         [expr] -> pprint' (runQ (def :: TableDef) expr)

@@ -17,7 +17,7 @@ import qualified Data.Text as T
 import qualified Data.Text as Text
 --import qualified Debug.Trace as DT
 import NammaDSL.Config (DefaultImports (..), GenerationType (BEAM_QUERIES))
-import NammaDSL.DSL.Parser.Storage (encryptedQueryParamType, isFallbackEncryptedType)
+import NammaDSL.DSL.Parser.Storage (encryptedQueryParamType, fallbackHelper, isFallbackEncryptedType)
 import NammaDSL.DSL.Syntax.Storage
 import NammaDSL.Generator.Haskell.Common (checkForPackageOverrides)
 import NammaDSL.GeneratorCore
@@ -154,7 +154,6 @@ generateBeamQueries (DefaultImports qualifiedImp simpleImp _packageImports _) st
         <> getAllCIMConstantImports
         <> concatMap getStorageRelationImports tableDef.fields
         <> qualifiedImp
-        <> ["Tools.Encryption" | not (null tableDef.encryptExisting)]
 
     getAllCIMConstantImports :: [String]
     getAllCIMConstantImports =
@@ -830,20 +829,22 @@ forceEncryptCreateStmt field =
 forceEncryptCreateExp :: FieldDef -> Q TH.Exp
 forceEncryptCreateExp field =
   if isMaybeType (haskellType field)
-    then vE "mapM" ~* vE "Tools.Encryption.forceEncrypt"
-    else vE "Tools.Encryption.forceEncrypt"
+    then vE "mapM" ~* vE (fallbackHelper (haskellType field) "forceEncrypt")
+    else vE (fallbackHelper (haskellType field) "forceEncrypt")
 
 forceEncryptToTTypeFn :: FieldDef -> String
 forceEncryptToTTypeFn field =
-  if isMaybeType (haskellType field)
-    then "Tools.Encryption.forceEncryptToTTypeMb"
-    else "Tools.Encryption.forceEncryptToTType"
+  fallbackHelper (haskellType field) $
+    if isMaybeType (haskellType field)
+      then "forceEncryptToTTypeMb"
+      else "forceEncryptToTType"
 
 toTTypeFn :: String -> String
 toTTypeFn haskellType =
-  if isMaybeType haskellType
-    then "Tools.Encryption.toTTypeMbEncryptedHashedWithFallback"
-    else "Tools.Encryption.toTTypeEncryptedHashedWithFallback"
+  fallbackHelper haskellType $
+    if isMaybeType haskellType
+      then "toTTypeMbEncryptedHashedWithFallback"
+      else "toTTypeEncryptedHashedWithFallback"
 
 withIdToTTypeTransformerArg :: TransformerFunction -> BeamField -> String -> Q TH.Exp
 withIdToTTypeTransformerArg tf beamField field

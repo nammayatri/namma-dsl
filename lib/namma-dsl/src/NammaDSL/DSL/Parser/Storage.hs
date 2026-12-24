@@ -8,7 +8,7 @@
 {-# OPTIONS_GHC -Wno-unused-top-binds #-}
 {-# OPTIONS_GHC -Wwarn=x-partial #-}
 
-module NammaDSL.DSL.Parser.Storage (storageParser, getOldSqlFile, debugParser, runAnyParser, sqlCleanedLineParser, SQL_MANIPULATION, defaultEncryptedBeamTypes, defaultEncryptedFromTType, defaultEncryptedToTTypes, encryptExistingBeamError, encryptExistingTypeError, fallbackWithoutEncryptExistingError, legacyDecQueryParamError, fallbackDomainType, defaultFallbackFromTType, isFallbackEncryptedType, encryptedQueryParamType) where
+module NammaDSL.DSL.Parser.Storage (storageParser, getOldSqlFile, debugParser, runAnyParser, sqlCleanedLineParser, SQL_MANIPULATION, defaultEncryptedBeamTypes, defaultEncryptedFromTType, defaultEncryptedToTTypes, encryptExistingBeamError, encryptExistingTypeError, fallbackWithoutEncryptExistingError, legacyDecQueryParamError, fallbackDomainType, fallbackModule, fallbackHelper, defaultFallbackFromTType, isFallbackEncryptedType, encryptedQueryParamType) where
 
 import Control.Lens.Combinators
 import Control.Lens.Operators
@@ -31,7 +31,7 @@ import qualified Data.List.Extra as L
 import Data.List.Split (split, splitOn, splitWhen, whenElt)
 import Data.Map (Map)
 import qualified Data.Map as M
-import Data.Maybe (catMaybes, fromMaybe, isJust, maybeToList)
+import Data.Maybe (catMaybes, fromMaybe, isJust, mapMaybe, maybeToList)
 import Data.Set (Set)
 import qualified Data.Set as S
 import qualified Data.Text as T
@@ -212,7 +212,7 @@ parseFields = do
             isEncryptedHashedField = isEncryptedHashedYamlType haskellType
             isFallbackField = isFallbackEncryptedType haskellType
             getDefaultFromTTypeForEncryptedField fn = pure $ makeTF impObj (defaultEncryptedFromTType haskellType fn)
-            getDefaultFromTTypeForFallbackField fn = pure $ makeTF impObj (defaultFallbackFromTType haskellType fn)
+            getDefaultFromTTypeForFallbackField fn = pure $ makeTF impObj (defaultFallbackFromTType typeQualifiedHaskellType fn)
         pure $
           FieldDef
             { fieldName = fieldName,
@@ -1460,20 +1460,33 @@ legacyDecQueryParamError encryptNames _fields params =
       let source = fromMaybe qp.qpName (L.stripSuffix "Dec" qp.qpName)
        in Just $ qp.qpName <> " is a legacy field. Use " <> source <> "."
 
--- | Domain type for an encryptExisting field. YAML writes
--- EncryptedHashedWithFallbackField; generation qualifies it as Tools.Encryption.
--- A YAML import from another module is replaced as a whole token, so
--- Kernel.External.Encryption.EncryptedHashedWithFallbackField does not become
--- Kernel.External.Encryption.Tools.Encryption.EncryptedHashedWithFallbackField.
+-- | Domain type for an encryptExisting field. The spec import qualifies
+-- EncryptedHashedWithFallbackField; generation keeps that module.
 fallbackDomainType :: String -> String
 fallbackDomainType haskellType =
-  concatMap rewriteToken (split (whenElt (`elem` ("() []'" :: String))) haskellType)
+  let _ = fallbackModule haskellType
+   in haskellType
+
+-- | Module of EncryptedHashedWithFallbackField after YAML import qualification.
+-- Tools.Encryption is not assumed: a service may not have that module.
+fallbackModule :: String -> String
+fallbackModule haskellType =
+  case mapMaybe moduleOf (split (whenElt (`elem` ("() []'" :: String))) haskellType) of
+    moduleName : _ -> moduleName
+    [] ->
+      error $
+        "EncryptedHashedWithFallbackField must be imported in the spec: " <> haskellType
   where
-    rewriteToken token
-      | token == "EncryptedHashedWithFallbackField"
-          || ".EncryptedHashedWithFallbackField" `L.isSuffixOf` token =
-        "Tools.Encryption.EncryptedHashedWithFallbackField"
-      | otherwise = token
+    moduleOf token
+      | ".EncryptedHashedWithFallbackField" `L.isSuffixOf` token =
+        L.stripSuffix ".EncryptedHashedWithFallbackField" token
+      | ".EncryptedHashedWithFallback" `L.isSuffixOf` token =
+        L.stripSuffix ".EncryptedHashedWithFallback" token
+      | otherwise = Nothing
+
+-- | Helper from the same module as the fallback type.
+fallbackHelper :: String -> String -> String
+fallbackHelper haskellType helper = fallbackModule haskellType <> "." <> helper
 
 isFallbackEncryptedType :: String -> Bool
 isFallbackEncryptedType = L.isInfixOf "EncryptedHashedWithFallbackField"
@@ -1497,9 +1510,10 @@ defaultFallbackFromTType haskellType fieldName =
   let encrypted = fieldName <> "Encrypted"
       hashed = fieldName <> "Hash"
       helper =
-        if isMaybeType haskellType
-          then "Tools.Encryption.fromTTypeMbEncryptedHashedWithFallback"
-          else "Tools.Encryption.fromTTypeEncryptedHashedWithFallback"
+        fallbackHelper haskellType $
+          if isMaybeType haskellType
+            then "fromTTypeMbEncryptedHashedWithFallback"
+            else "fromTTypeEncryptedHashedWithFallback"
       -- Strict helper throws InternalError, so fromTType must bind it.
       marker = if isMaybeType haskellType then "|E" else "|ME"
    in helper <> " " <> encrypted <> " " <> hashed <> " " <> fieldName <> marker

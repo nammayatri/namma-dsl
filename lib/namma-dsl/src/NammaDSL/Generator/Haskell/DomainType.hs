@@ -56,7 +56,6 @@ generateDomainType (DefaultImports qualifiedImp simpleImp _packageImports _) sto
       removeDefaultImports allSimpleImports moduleName' $
         (imports tableDef)
           <> qualifiedImp
-          <> ["Tools.Encryption" | not (null tableDef.encryptExisting)]
 
     codeBody' = generateCodeBody mkCodeBody tableDef
 
