@@ -21,9 +21,12 @@ import NammaDSL.DSL.Parser.Enum (readEnum)
 import NammaDSL.DSL.Parser.HideSecrets (checkHideSecrets, hideSecretsExtensions)
 import NammaDSL.DSL.Parser.Pii (expandNotEncryptedField, isPiiFieldName, isPiiFieldNameWith, notEncryptedPlaintextWarning, plaintextPiiFields)
 import NammaDSL.DSL.Parser.Storage (defaultEncryptedBeamTypes, defaultEncryptedFromTType, defaultEncryptedToTTypes, defaultFallbackFromTType, encryptExistingBeamError, encryptExistingTypeError, fallbackDomainType, fallbackWithoutEncryptExistingError, legacyDecQueryParamError)
+import qualified NammaDSL.DSL.Spec as Spec
+import qualified NammaDSL.DSL.Spec.Parser as SpecParser
+import qualified NammaDSL.DSL.Spec.Utils as SpecUtils
 import NammaDSL.DSL.Syntax.API (ApiRead (..), TypeObject (..), apiTypes, hideSecretsMapping, types)
 import NammaDSL.DSL.Syntax.Common (RecordType (..))
-import NammaDSL.DSL.Syntax.Storage (BeamField (..), FieldConstraint (NotNull), FieldDef (..), Operator (Eq), Param (Variable), QueryParam (..), SqlFieldUpdates (DropNotNull), TFType (PureT), TableDef, TransformerFunction (..), WhereClause (Leaf))
+import NammaDSL.DSL.Syntax.Storage (BeamField (..), FieldConstraint (NotNull), FieldDef (..), Operator (Eq), Param (Variable), QueryParam (..), SqlFieldUpdates (DropNotNull), TFType (PureT), TableDef, TransformerFunction (..), WhereClause (Leaf), specImports)
 import NammaDSL.Generator.Haskell.ApiTypes (apiTypesUnits, previewHaskellTypes, previewHaskellTypesWith)
 import NammaDSL.Generator.Haskell.BeamQueries (forceEncryptCreateStmt, generateClause, generateQueryParams)
 import NammaDSL.Generator.Haskell.Common (ApiSignatureUnit (..), ApiUnit (..), signatureTypeTH)
@@ -114,6 +117,7 @@ main = do
   checkEncryptExistingFind
   checkHideSecretsSpec
   checkReadEnum
+  checkSpecImports
 
 compareSingleEndpointPrint :: IO ()
 compareSingleEndpointPrint = do
@@ -356,19 +360,19 @@ checkEncryptExisting :: IO ()
 checkEncryptExisting = do
   check
     "Maybe domain type keeps the spec import"
-    (fallbackDomainType "Maybe (Kernel.External.Encryption.WithFallback.EncryptedHashedWithFallbackField e Text)")
+    (fallbackDomainType fallbackImports "Maybe (Kernel.External.Encryption.WithFallback.EncryptedHashedWithFallbackField e Text)")
     "Maybe (Kernel.External.Encryption.WithFallback.EncryptedHashedWithFallbackField e Text)"
   check
     "already qualified fallback type stays qualified"
-    (fallbackDomainType "Maybe (Kernel.External.Encryption.WithFallback.EncryptedHashedWithFallbackField e Text)")
+    (fallbackDomainType fallbackImports "Maybe (Kernel.External.Encryption.WithFallback.EncryptedHashedWithFallbackField e Text)")
     "Maybe (Kernel.External.Encryption.WithFallback.EncryptedHashedWithFallbackField e Text)"
   check
     "Maybe fromTType reads encrypted, hash, and leftover"
-    (defaultFallbackFromTType "Maybe (Kernel.External.Encryption.WithFallback.EncryptedHashedWithFallbackField e Text)" "certificateNumber")
+    (defaultFallbackFromTType fallbackImports "Maybe (Kernel.External.Encryption.WithFallback.EncryptedHashedWithFallbackField e Text)" "certificateNumber")
     "Kernel.External.Encryption.WithFallback.fromTTypeMbEncryptedHashedWithFallback certificateNumberEncrypted certificateNumberHash certificateNumber|E"
   check
     "Strict fromTType binds the InternalError helper"
-    (defaultFallbackFromTType "Kernel.External.Encryption.WithFallback.EncryptedHashedWithFallbackField e Text" "email")
+    (defaultFallbackFromTType fallbackImports "Kernel.External.Encryption.WithFallback.EncryptedHashedWithFallbackField e Text" "email")
     "Kernel.External.Encryption.WithFallback.fromTTypeEncryptedHashedWithFallback emailEncrypted emailHash email|ME"
   check "beamFields beside encryptExisting is an error" (encryptExistingBeamError "gstNumber" True) (Just "gstNumber: encryptExisting and beamFields both describe this column")
   check "encryptExisting without beamFields is accepted" (encryptExistingBeamError "gstNumber" False) Nothing
@@ -416,7 +420,7 @@ checkEncryptExisting = do
     fallbackField =
       FieldDef
         { fieldName = "certificateNumber",
-          haskellType = fallbackDomainType maybeType,
+          haskellType = fallbackDomainType fallbackImports maybeType,
           beamFields = [],
           fromTType = Nothing,
           isEncrypted = True,
@@ -440,8 +444,8 @@ checkEncryptExistingUpdateSets = do
     (printed [strictFallback] [QueryParam "panNumber" strictFallbackType Nothing False])
     "[Se.Set Beam.panNumberEncrypted panNumberEncrypted, Se.Set Beam.panNumberHash panNumberHash, Se.Set Beam.panNumber panNumberPlain]"
   where
-    fallbackType = fallbackDomainType "Maybe (Kernel.External.Encryption.WithFallback.EncryptedHashedWithFallbackField e Text)"
-    strictFallbackType = fallbackDomainType "Kernel.External.Encryption.WithFallback.EncryptedHashedWithFallbackField e Text"
+    fallbackType = fallbackDomainType fallbackImports "Maybe (Kernel.External.Encryption.WithFallback.EncryptedHashedWithFallbackField e Text)"
+    strictFallbackType = fallbackDomainType fallbackImports "Kernel.External.Encryption.WithFallback.EncryptedHashedWithFallbackField e Text"
     printed fields params =
       case generateQueryParams fields params of
         [expr] -> pprint' (runQ (def :: TableDef) expr)
@@ -491,12 +495,12 @@ checkEncryptExistingCreate = do
     (printed strictFallback)
     "email <- Kernel.External.Encryption.WithFallback.forceEncrypt tbl.email"
   where
-    fallbackType = fallbackDomainType "Maybe (Kernel.External.Encryption.WithFallback.EncryptedHashedWithFallbackField e Text)"
-    strictFallbackType = fallbackDomainType "Kernel.External.Encryption.WithFallback.EncryptedHashedWithFallbackField e Text"
+    fallbackType = fallbackDomainType fallbackImports "Maybe (Kernel.External.Encryption.WithFallback.EncryptedHashedWithFallbackField e Text)"
+    strictFallbackType = fallbackDomainType fallbackImports "Kernel.External.Encryption.WithFallback.EncryptedHashedWithFallbackField e Text"
     maybeFallback = fallbackField "certificateNumber" fallbackType
     strictFallback = fallbackField "email" strictFallbackType
     printed field =
-      case runQ (def :: TableDef) (execWriterT (forceEncryptCreateStmt field)) of
+      case runQ ((def :: TableDef) {specImports = fallbackImports}) (execWriterT (forceEncryptCreateStmt field)) of
         [stmt] -> pprint' stmt
         _ -> ""
     fallbackField name haskellType =
@@ -568,8 +572,8 @@ checkEncryptExistingFind = do
     (printedBeam emailField "emailHash")
     "Se.Is Beam.emailHash $ Se.Eq emailHashBeam"
   where
-    fallbackType = fallbackDomainType "Kernel.External.Encryption.WithFallback.EncryptedHashedWithFallbackField e Text"
-    maybeFallbackType = fallbackDomainType "Maybe (Kernel.External.Encryption.WithFallback.EncryptedHashedWithFallbackField e Text)"
+    fallbackType = fallbackDomainType fallbackImports "Kernel.External.Encryption.WithFallback.EncryptedHashedWithFallbackField e Text"
+    maybeFallbackType = fallbackDomainType fallbackImports "Maybe (Kernel.External.Encryption.WithFallback.EncryptedHashedWithFallbackField e Text)"
     printed field name =
       case generateClause [field] False (Leaf (QueryParam name "Kernel.Prelude.Text" Nothing False, Just Eq)) of
         [expr] -> pprint' (runQ (def :: TableDef) expr)
@@ -705,6 +709,47 @@ checkHideSecretsSpec = do
     hasError needle messages = any (needle `isInfixOf`) messages
     mkRec name fields derive hide keep = TypeObject Data (name, (fields, derive)) False hide keep
     mkEnum name arms derive = TypeObject Data (name, ([("enum", arms)], derive)) False [] []
+    check msg got want =
+      unless (got == want) $
+        fail (msg <> "\n got:  " <> show got <> "\n want: " <> show want)
+
+fallbackImports :: Spec.SpecImports
+fallbackImports =
+  SpecParser.parseSpecImports $
+    KM.fromList
+      [ ( fromText "imports",
+          Object $
+            KM.fromList
+              [ (fromText "EncryptedHashedWithFallbackField", String "Kernel.External.Encryption.WithFallback")
+              ]
+        )
+      ]
+
+checkSpecImports :: IO ()
+checkSpecImports = do
+  let yaml =
+        KM.fromList
+          [ ( fromText "imports",
+              Object $
+                KM.fromList
+                  [ (fromText "Person", String "Domain.Types.Person"),
+                    (fromText "EncryptedHashedWithFallbackField", String "Kernel.External.Encryption.WithFallback")
+                  ]
+            )
+          ]
+      specImports = SpecParser.parseSpecImports yaml
+  check "Person resolves through Spec.Utils.lookupImport" (SpecUtils.lookupImport specImports "Person") (Just "Domain.Types.Person")
+  check
+    "fallback type resolves through Spec.Utils.lookupImport"
+    (SpecUtils.lookupImport specImports "EncryptedHashedWithFallbackField")
+    (Just "Kernel.External.Encryption.WithFallback")
+  check "a missing import is Nothing" (SpecUtils.lookupImport specImports "Text") Nothing
+  check "a missing imports key is an empty map" (SpecParser.parseSpecImports KM.empty) (Spec.SpecImports [])
+  check
+    "fallback module comes from SpecImports"
+    (SpecUtils.fallbackModule specImports)
+    "Kernel.External.Encryption.WithFallback"
+  where
     check msg got want =
       unless (got == want) $
         fail (msg <> "\n got:  " <> show got <> "\n want: " <> show want)

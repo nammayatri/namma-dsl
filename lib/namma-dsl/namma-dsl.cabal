@@ -34,6 +34,10 @@ library
       NammaDSL.DSL.Parser.HideSecrets
       NammaDSL.DSL.Parser.Pii
       NammaDSL.DSL.Parser.Storage
+      NammaDSL.DSL.Spec
+      NammaDSL.DSL.Spec.Conversion
+      NammaDSL.DSL.Spec.Parser
+      NammaDSL.DSL.Spec.Utils
       NammaDSL.DSL.Syntax.API
       NammaDSL.DSL.Syntax.Common
       NammaDSL.DSL.Syntax.Storage
@@ -158,6 +162,10 @@ test-suite namma-dsl-tests
       NammaDSL.DSL.Parser.HideSecrets
       NammaDSL.DSL.Parser.Pii
       NammaDSL.DSL.Parser.Storage
+      NammaDSL.DSL.Spec
+      NammaDSL.DSL.Spec.Conversion
+      NammaDSL.DSL.Spec.Parser
+      NammaDSL.DSL.Spec.Utils
       NammaDSL.DSL.Syntax.API
       NammaDSL.DSL.Syntax.Common
       NammaDSL.DSL.Syntax.Storage

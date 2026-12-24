@@ -124,13 +124,19 @@ getFieldRelationAndHaskellType str' = do
 
 -- makeTypeQualified (Maybe Module name)
 makeTypeQualified :: [(String, String)] -> Maybe String -> Maybe [String] -> Maybe [String] -> Maybe String -> Object -> String -> String
-makeTypeQualified defaultTypeImport moduleName excludedList dList defaultImportModule obj str' = concatMap replaceOrKeep (split (whenElt (`elem` typeDelimiter)) str) <> opt
+makeTypeQualified defaultTypeImport moduleName excludedList dList defaultImportModule obj =
+  makeTypeQualifiedLookup defaultTypeImport moduleName excludedList dList defaultImportModule $ \tk ->
+    case preview (ix "imports" . key (fromString tk) . _String) obj of
+      Just t -> Just t
+      Nothing -> find ((== tk) . fst) defaultTypeImport >>= pure . snd
+
+-- | Same qualification, with the import map already parsed.
+makeTypeQualifiedLookup :: [(String, String)] -> Maybe String -> Maybe [String] -> Maybe [String] -> Maybe String -> (String -> Maybe String) -> String -> String
+makeTypeQualifiedLookup defaultTypeImport moduleName excludedList dList defaultImportModule lookupImport str' = concatMap replaceOrKeep (split (whenElt (`elem` typeDelimiter)) str) <> opt
   where
     (str, opt) = break (== '|') str'
     getQualifiedImport :: String -> Maybe String
-    getQualifiedImport tk = case preview (ix "imports" . key (fromString tk) . _String) obj of
-      Just t -> Just t
-      Nothing -> find ((== tk) . fst) defaultTypeImport >>= pure . snd
+    getQualifiedImport tk = lookupImport tk <|> (find ((== tk) . fst) defaultTypeImport >>= pure . snd)
 
     replaceOrKeep :: String -> String
     replaceOrKeep word

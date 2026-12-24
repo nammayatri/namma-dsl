@@ -18,7 +18,7 @@ import Control.Monad.Trans.RWS.Lazy
 import Data.Aeson
 import Data.Aeson.Key (fromString, toString)
 import qualified Data.Aeson.KeyMap as KM
-import Data.Aeson.Lens (key, _Array, _Object, _Value)
+import Data.Aeson.Lens (_Array, _Object, _Value)
 import Data.Bifunctor
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.UTF8 as BSU
@@ -31,7 +31,7 @@ import qualified Data.List.Extra as L
 import Data.List.Split (split, splitOn, splitWhen, whenElt)
 import Data.Map (Map)
 import qualified Data.Map as M
-import Data.Maybe (catMaybes, fromMaybe, isJust, mapMaybe, maybeToList)
+import Data.Maybe (catMaybes, fromMaybe, isJust, maybeToList)
 import Data.Set (Set)
 import qualified Data.Set as S
 import qualified Data.Text as T
@@ -44,6 +44,9 @@ import FlatParse.Basic
 import NammaDSL.AccessorTH
 import NammaDSL.DSL.Parser.Enum (readEnum)
 import NammaDSL.DSL.Parser.Pii (expandNotEncryptedField, notEncryptedPlaintextWarning)
+import qualified NammaDSL.DSL.Spec as Spec
+import qualified NammaDSL.DSL.Spec.Parser as SpecParser
+import qualified NammaDSL.DSL.Spec.Utils as SpecUtils
 import NammaDSL.DSL.Syntax.Common
 import NammaDSL.DSL.Syntax.Storage
 import NammaDSL.Utils hiding (typeDelimiter)
@@ -58,6 +61,7 @@ import Prelude
 
 parseTableDef :: StorageParserM ()
 parseTableDef = do
+  parseSpecImports
   parseSqlTableName
   parseExtraTypes
   parseIntermediateTransformers
@@ -130,12 +134,17 @@ parseDefaultQueryTypeConstraint = do
 parseIntermediateTransformers :: StorageParserM ()
 parseIntermediateTransformers = do
   obj <- gets (dataObject . extraParseInfo)
-  impObj <- gets (.extraParseInfo.yamlObject)
-  let mkInterTfs (outputVarName, rawTf) = ITransformer outputVarName (makeTF impObj rawTf)
+  specImports <- gets (.tableDef.specImports)
+  let mkInterTfs (outputVarName, rawTf) = ITransformer outputVarName (makeTF specImports rawTf)
       toTTypeTfs = fromMaybe [] (obj ^? (ix acc_intermediateTransformers . _Object . ix acc_toTType . _Array . to V.toList . to (concatMap mkList) . to (map mkInterTfs)))
       fromTTypeTfs = fromMaybe [] (obj ^? (ix acc_intermediateTransformers . _Object . ix acc_fromTType . _Array . to V.toList . to (concatMap mkList) . to (map mkInterTfs)))
       interTfs = IntermediateTransformers toTTypeTfs fromTTypeTfs
   modify $ \s -> s {tableDef = (tableDef s) {intermediateTransformers = interTfs}}
+
+parseSpecImports :: StorageParserM ()
+parseSpecImports = do
+  yml <- gets (.extraParseInfo.yamlObject)
+  modify $ \s -> s {tableDef = (tableDef s) {specImports = SpecParser.parseSpecImports yml}}
 
 parseSqlTableName :: StorageParserM ()
 parseSqlTableName = do
@@ -147,14 +156,14 @@ parseSqlTableName = do
 parseExtraTypes :: StorageParserM ()
 parseExtraTypes = do
   dList <- gets (.extraParseInfo.dList)
-  importObj <- gets (.extraParseInfo.yamlObject)
+  specImports <- gets (.tableDef.specImports)
   moduleName <- gets (.extraParseInfo.domainName)
   defaultImportModule <- asks (.domainTypeModulePrefix)
   defaultTypeImportMap <- asks (.storageDefaultTypeImportMapper)
   parseTypes
   _types <- gets (types . tableDef)
   let mkEnumTypeQualified enumTp =
-        FieldType $ L.intercalate "," $ map (uncurry (<>) . second (makeTypeQualified defaultTypeImportMap (Just moduleName) (Just allExcludeQualified) (Just dList) (Just defaultImportModule) importObj) . L.breakOn " ") (L.trim <$> L.splitOn "," enumTp.getFieldType)
+        FieldType $ L.intercalate "," $ map (uncurry (<>) . second (qualifyFromSpecImports defaultTypeImportMap (Just moduleName) (Just allExcludeQualified) (Just dList) (Just defaultImportModule) specImports) . L.breakOn " ") (L.trim <$> L.splitOn "," enumTp.getFieldType)
       mkQualifiedTypeObject = \(TypeObject recType _nm arrOfFields derive overrideDerives) ->
         TypeObject
           recType
@@ -164,7 +173,7 @@ parseExtraTypes = do
                   ( _n,
                     if _n.getFieldName == "enum"
                       then mkEnumTypeQualified _t
-                      else FieldType $ makeTypeQualified defaultTypeImportMap (Just moduleName) (Just allExcludeQualified) (Just dList) (Just defaultImportModule) importObj _t.getFieldType
+                      else FieldType $ qualifyFromSpecImports defaultTypeImportMap (Just moduleName) (Just allExcludeQualified) (Just dList) (Just defaultImportModule) specImports _t.getFieldType
                   )
               )
               arrOfFields
@@ -183,7 +192,7 @@ parseFields = do
   moduleName <- gets (domainName . extraParseInfo)
   excludedList <- Just <$> gets (excludedImportList . extraParseInfo) -- remove just later ...
   dataList <- gets (dList . extraParseInfo)
-  impObj <- gets (yamlObject . extraParseInfo)
+  specImports <- gets (.tableDef.specImports)
   obj <- gets (dataObject . extraParseInfo)
   defaultImportModule <- asks (.domainTypeModulePrefix)
   extraDefaultFields <- asks (.extraDefaultFields)
@@ -197,22 +206,22 @@ parseFields = do
             (haskellTypeRaw, optionalRelation) = break (== '|') $ snd field
             (haskellType, markedPlain) = first T.unpack (expandNotEncryptedField (T.pack haskellTypeRaw))
             fieldKey = fromString fieldName
-            parseFromTType = obj ^? ix acc_fromTType . _Object . ix fieldKey . _String . to (makeTF impObj)
+            parseFromTType = obj ^? ix acc_fromTType . _Object . ix fieldKey . _String . to (makeTF specImports)
         when markedPlain $
           liftIO $
             hPutStrLn stderr $
               T.unpack $
                 notEncryptedPlaintextWarning (T.pack moduleName) (T.pack fieldName)
         getbeamFields <- makeBeamFields fieldName haskellType
-        let typeQualifiedHaskellType = makeTypeQualified defaultTypeImportMap (Just moduleName) excludedList (Just dataList) (Just defaultImportModule) impObj haskellType
+        let typeQualifiedHaskellType = qualifyFromSpecImports defaultTypeImportMap (Just moduleName) excludedList (Just dataList) (Just defaultImportModule) specImports haskellType
             fieldRelationAndModule =
               if has (ix acc_beamFields . _Object . ix fieldKey . _Object) obj
                 then Nothing
                 else getFieldRelationAndHaskellType $ typeQualifiedHaskellType <> optionalRelation
             isEncryptedHashedField = isEncryptedHashedYamlType haskellType
             isFallbackField = isFallbackEncryptedType haskellType
-            getDefaultFromTTypeForEncryptedField fn = pure $ makeTF impObj (defaultEncryptedFromTType haskellType fn)
-            getDefaultFromTTypeForFallbackField fn = pure $ makeTF impObj (defaultFallbackFromTType typeQualifiedHaskellType fn)
+            getDefaultFromTTypeForEncryptedField fn = pure $ makeTF specImports (defaultEncryptedFromTType haskellType fn)
+            getDefaultFromTTypeForFallbackField fn = pure $ makeTF specImports (defaultFallbackFromTType specImports typeQualifiedHaskellType fn)
         pure $
           FieldDef
             { fieldName = fieldName,
@@ -259,9 +268,11 @@ parseEncryptExisting obj =
 -- EncryptedHashedWithFallbackField; leftover stays inside that value.
 -- A beamFields entry for the same name is an error.
 applyEncryptExistingFallback :: Object -> [String] -> [FieldDef] -> StorageParserM [FieldDef]
-applyEncryptExistingFallback obj names defs = foldlM rewriteField defs (L.nub names)
+applyEncryptExistingFallback obj names defs = do
+  specImports <- gets (.tableDef.specImports)
+  foldlM (rewriteField specImports) defs (L.nub names)
   where
-    rewriteField acc name = do
+    rewriteField specImports acc name = do
       let hasBeam =
             has (ix acc_beamFields . _Object . ix (fromString name)) obj
               || has (ix acc_beamFields . _Object . ix (fromString (name <> "Dec"))) obj
@@ -275,7 +286,7 @@ applyEncryptExistingFallback obj names defs = foldlM rewriteField defs (L.nub na
             Just msg -> error msg
             Nothing -> pure candidate
       leftoverBeams <- makeBeamFields name "Maybe Text"
-      let fallbackType = fallbackDomainType (haskellType source)
+      let fallbackType = fallbackDomainType specImports (haskellType source)
           rewriteBeam beam
             | bFieldName beam == name <> "Encrypted" =
               beam
@@ -308,7 +319,7 @@ applyEncryptExistingFallback obj names defs = foldlM rewriteField defs (L.nub na
             source
               { haskellType = fallbackType,
                 beamFields = map rewriteBeam (beamFields source) <> [leftover],
-                fromTType = Just (makeTF obj (defaultFallbackFromTType (haskellType source) name)),
+                fromTType = Just (makeTF specImports (defaultFallbackFromTType specImports (haskellType source) name)),
                 isEncrypted = True
               }
       when (any (\candidate -> fieldName candidate == name <> "Dec") acc) $
@@ -319,10 +330,10 @@ applyEncryptExistingFallback obj names defs = foldlM rewriteField defs (L.nub na
 modifyWithIdRelationalFields :: StorageParserM ()
 modifyWithIdRelationalFields = do
   obj <- gets (dataObject . extraParseInfo)
-  impObj <- gets (yamlObject . extraParseInfo)
+  specImports <- gets (.tableDef.specImports)
   fields <- gets (fields . tableDef)
   let parseToTTypeFor idBeamFieldName =
-        obj ^? (ix acc_toTType . _Object) >>= preview (ix (fromString idBeamFieldName) . _String . to (makeTF impObj))
+        obj ^? (ix acc_toTType . _Object) >>= preview (ix (fromString idBeamFieldName) . _String . to (makeTF specImports))
       mkWithIdBeamField fieldDef idBeamFieldName bType constraints defaultExtractor =
         let maybeToTType = parseToTTypeFor idBeamFieldName
             -- yaml toTType replaces the default getId/(.id) extractors, not stacks on top
@@ -415,11 +426,11 @@ parseCachedQueries = do
   excludedList <- gets (.extraParseInfo.excludedImportList)
   dList <- gets (.extraParseInfo.dList)
   fields <- gets (.tableDef.fields)
-  impObj <- gets (.extraParseInfo.yamlObject)
+  specImports <- gets (.tableDef.specImports)
   obj <- gets (.extraParseInfo.dataObject)
   defaultImportModule <- asks (.domainTypeModulePrefix)
   defaultTypeImportMap <- asks (.storageDefaultTypeImportMapper)
-  let makeTypeQualified' = makeTypeQualified defaultTypeImportMap (Just moduleName) (Just excludedList) (Just dList) (Just defaultImportModule) impObj
+  let makeTypeQualified' = qualifyFromSpecImports defaultTypeImportMap (Just moduleName) (Just excludedList) (Just dList) (Just defaultImportModule) specImports
       rawCachedQueries = obj ^? ix acc_cachedQueries . _Value . to mkListObject
       parseKeyParam paramValue = case paramValue of
         pObj@(Object _) ->
@@ -530,12 +541,12 @@ parseQueries = do
   dList <- gets (.extraParseInfo.dList)
   fields <- gets (.tableDef.fields)
   encryptExistingNames <- gets (.tableDef.encryptExisting)
-  impObj <- gets (.extraParseInfo.yamlObject)
+  specImports <- gets (.tableDef.specImports)
   obj <- gets (.extraParseInfo.dataObject)
   defaultImportModule <- asks (.domainTypeModulePrefix)
   defaultTypeImportMap <- asks (.storageDefaultTypeImportMapper)
   let bFields = concatMap beamFields fields
-      _makeTypeQualified' = makeTypeQualified defaultTypeImportMap (Just moduleName) (Just excludedList) (Just dList) (Just defaultImportModule) impObj
+      _makeTypeQualified' = qualifyFromSpecImports defaultTypeImportMap (Just moduleName) (Just excludedList) (Just dList) (Just defaultImportModule) specImports
       mbQueries = obj ^? ix acc_queries . _Value . to mkListObject
       excludedQueries = fromMaybe [] $ obj ^? ix acc_excludedDefaultQueries . _Array . to V.toList . to (map valueToString)
       parseQuery query = do
@@ -959,7 +970,12 @@ sqlCleanedLineParser line
 
     parseAlterTable :: PS.Parser SQL_MANIPULATION
     parseAlterTable =
-      PS.string "ALTER" >> PS.spaces >> PS.string "TABLE" >> PS.spaces >> PS.manyTill PS.anyChar PS.space >> PS.spaces
+      PS.string "ALTER"
+        >> PS.spaces
+        >> PS.string "TABLE"
+        >> PS.spaces
+        >> PS.manyTill PS.anyChar PS.space
+        >> PS.spaces
         >> ( PS.try parseAddColumn
                <||> PS.try parseDropColumn
                <||> PS.try parseAlterColumn
@@ -987,12 +1003,12 @@ sqlCleanedLineParser line
     parseConstraints =
       PS.spaces
         >> PS.try (PS.string "NOT NULL" >> return SET_NOT_NULL)
-        <||> PS.try
-          ( do
-              PS.string "default" >> PS.spaces
-              defaultVal <- L.trim <$> PS.manyTill PS.anyChar (PS.lookAhead $ PS.try (PS.string ";") <||> PS.try (PS.string "NOT NULL"))
-              return $ SET_DEFAULT defaultVal
-          )
+          <||> PS.try
+            ( do
+                PS.string "default" >> PS.spaces
+                defaultVal <- L.trim <$> PS.manyTill PS.anyChar (PS.lookAhead $ PS.try (PS.string ";") <||> PS.try (PS.string "NOT NULL"))
+                return $ SET_DEFAULT defaultVal
+            )
 
     parseDropColumn :: PS.Parser SQL_MANIPULATION
     parseDropColumn = do
@@ -1092,7 +1108,7 @@ alterColumnApply mp colName = \case
   DROP_DEFAULT -> M.adjust (\bf -> bf {bDefaultVal = Nothing}) (snakeCaseToCamelCase $ removeQuoteWrap colName) mp
   CHANGE_TYPE newType -> M.adjust (\bf -> bf {bSqlType = newType}) (snakeCaseToCamelCase $ removeQuoteWrap colName) mp
 
-runAnyParser :: Show a => Parser e a -> String -> IO (Maybe a)
+runAnyParser :: (Show a) => Parser e a -> String -> IO (Maybe a)
 runAnyParser parser str = do
   pure $ go (runParser parser $ BSU.fromString str)
   where
@@ -1343,8 +1359,8 @@ beamFieldsWithExtractors fieldName haskellType extractorFuncs = do
     capitalise [] = []
     capitalise (c : cs) = toUpper c : cs
 
-makeTF :: Object -> String -> TransformerFunction
-makeTF impObj func =
+makeTF :: Spec.SpecImports -> String -> TransformerFunction
+makeTF specImports func =
   TransformerFunction
     { tfName = qualifiedName,
       tfType = tfType',
@@ -1360,8 +1376,13 @@ makeTF impObj func =
         then
           if '.' `L.elem` name || isEmbeddedArgs
             then name
-            else maybe (error $ "Function " <> func <> " not imported") (\nm -> nm <> "." <> name) $ impObj ^? ix acc_imports . key (fromString name) . _String
+            else maybe (error $ "Function " <> func <> " not imported") (\nm -> T.unpack nm <> "." <> name) $ SpecUtils.lookupImport specImports (T.pack name)
         else name
+
+qualifyFromSpecImports :: [(String, String)] -> Maybe String -> Maybe [String] -> Maybe [String] -> Maybe String -> Spec.SpecImports -> String -> String
+qualifyFromSpecImports defaultTypeImport moduleName excludedList dList defaultImportModule specImports =
+  makeTypeQualifiedLookup defaultTypeImport moduleName excludedList dList defaultImportModule $ \tk ->
+    T.unpack <$> SpecUtils.lookupImport specImports (T.pack tk) -- TODO T.unpack -> T.pack
 
 -- | Column types for an EncryptedHashedField with no manual beamFields.
 -- Strict Text gives Text and DbHash. Maybe Text gives Maybe Text and Maybe DbHash.
@@ -1462,31 +1483,19 @@ legacyDecQueryParamError encryptNames _fields params =
 
 -- | Domain type for an encryptExisting field. The spec import qualifies
 -- EncryptedHashedWithFallbackField; generation keeps that module.
-fallbackDomainType :: String -> String
-fallbackDomainType haskellType =
-  let _ = fallbackModule haskellType
+fallbackDomainType :: Spec.SpecImports -> String -> String
+fallbackDomainType specImports haskellType =
+  let _ = fallbackModule specImports
    in haskellType
 
--- | Module of EncryptedHashedWithFallbackField after YAML import qualification.
+-- | Module of EncryptedHashedWithFallbackField from the spec imports map.
 -- Tools.Encryption is not assumed: a service may not have that module.
-fallbackModule :: String -> String
-fallbackModule haskellType =
-  case mapMaybe moduleOf (split (whenElt (`elem` ("() []'" :: String))) haskellType) of
-    moduleName : _ -> moduleName
-    [] ->
-      error $
-        "EncryptedHashedWithFallbackField must be imported in the spec: " <> haskellType
-  where
-    moduleOf token
-      | ".EncryptedHashedWithFallbackField" `L.isSuffixOf` token =
-        L.stripSuffix ".EncryptedHashedWithFallbackField" token
-      | ".EncryptedHashedWithFallback" `L.isSuffixOf` token =
-        L.stripSuffix ".EncryptedHashedWithFallback" token
-      | otherwise = Nothing
+fallbackModule :: Spec.SpecImports -> String
+fallbackModule = T.unpack . SpecUtils.fallbackModule
 
 -- | Helper from the same module as the fallback type.
-fallbackHelper :: String -> String -> String
-fallbackHelper haskellType helper = fallbackModule haskellType <> "." <> helper
+fallbackHelper :: Spec.SpecImports -> String -> String
+fallbackHelper specImports helper = fallbackModule specImports <> "." <> helper
 
 isFallbackEncryptedType :: String -> Bool
 isFallbackEncryptedType = L.isInfixOf "EncryptedHashedWithFallbackField"
@@ -1505,12 +1514,12 @@ nullableBeamType beamType
   | otherwise = "Kernel.Prelude.Maybe " <> beamType
 
 -- | fromTType reads encrypted, hash, and the old plaintext column.
-defaultFallbackFromTType :: String -> String -> String
-defaultFallbackFromTType haskellType fieldName =
+defaultFallbackFromTType :: Spec.SpecImports -> String -> String -> String
+defaultFallbackFromTType specImports haskellType fieldName =
   let encrypted = fieldName <> "Encrypted"
       hashed = fieldName <> "Hash"
       helper =
-        fallbackHelper haskellType $
+        fallbackHelper specImports $
           if isMaybeType haskellType
             then "fromTTypeMbEncryptedHashedWithFallback"
             else "fromTTypeEncryptedHashedWithFallback"
@@ -1546,7 +1555,7 @@ makeBeamFields fieldName haskellType = do
   excludedList <- gets (.extraParseInfo.excludedImportList)
   dataList <- gets (.extraParseInfo.dList)
   enumList <- gets (.extraParseInfo.enumList)
-  impObj <- gets (.extraParseInfo.yamlObject)
+  specImports <- gets (.tableDef.specImports)
   obj <- gets (.extraParseInfo.dataObject)
   let isSplitEncryptedField = isSplitEncryptedYamlType haskellType
   let constraintsObj = obj ^? (ix acc_constraints . _Object)
@@ -1559,8 +1568,8 @@ makeBeamFields fieldName haskellType = do
       let (bEncryptedFieldType, bHashFieldType) = defaultEncryptedBeamTypes haskellType
           bEncryptedFieldName = fieldName ++ "Encrypted"
           bHashFieldName = fieldName ++ "Hash"
-          qType = makeTypeQualified defaultTypeImportMap (Just moduleName) (Just excludedList) (Just dataList) (Just defaultImportModule) impObj
-          getToTType fn = obj ^? (ix acc_toTType . _Object) >>= preview (ix (fromString fn) . _String . to (makeTF impObj))
+          qType = qualifyFromSpecImports defaultTypeImportMap (Just moduleName) (Just excludedList) (Just dataList) (Just defaultImportModule) specImports
+          getToTType fn = obj ^? (ix acc_toTType . _Object) >>= preview (ix (fromString fn) . _String . to (makeTF specImports))
           (encryptedToTType, hashToTType) = defaultEncryptedToTTypes haskellType fieldName
           bEncryptedFieldDefaultToTType = TransformerFunction encryptedToTType PureT True
           bHashFieldDefaultToTType = TransformerFunction hashToTType PureT True
@@ -1597,13 +1606,13 @@ makeBeamFields fieldName haskellType = do
                 beamType = fromMaybe (findBeamType tpp) (beamTypeObj >>= preview (ix fieldKey . _String))
                 sqlType = fromMaybe (findMatchingSqlType sqlTypeMapper enumList tpp beamType) (sqlTypeObj >>= preview (ix fieldKey . _String))
                 defaultValue = maybe (sqlDefaultsWrtName fName) pure (defaultsObj >>= preview (ix fieldKey . _String))
-                parseToTType = obj ^? (ix acc_toTType . _Object) >>= preview (ix fieldKey . _String . to (makeTF impObj))
+                parseToTType = obj ^? (ix acc_toTType . _Object) >>= preview (ix fieldKey . _String . to (makeTF specImports))
                 constraints = L.nub $ getDefaultFieldConstraints fName beamType ++ parseFieldConstraints constraintsObj fieldKey
                 isEncrypted = isSplitEncryptedYamlType tpp
              in BeamField
                   { bFieldName = fName,
-                    hFieldType = makeTypeQualified defaultTypeImportMap (Just moduleName) (Just excludedList) (Just dataList) (Just defaultImportModule) impObj haskellType,
-                    bFieldType = makeTypeQualified defaultTypeImportMap (Just moduleName) (Just excludedList) (Just dataList) (Just defaultImportModule) impObj beamType,
+                    hFieldType = qualifyFromSpecImports defaultTypeImportMap (Just moduleName) (Just excludedList) (Just dataList) (Just defaultImportModule) specImports haskellType,
+                    bFieldType = qualifyFromSpecImports defaultTypeImportMap (Just moduleName) (Just excludedList) (Just dataList) (Just defaultImportModule) specImports beamType,
                     bConstraints = constraints,
                     bFieldUpdates = [], -- not required while creating
                     bSqlType = sqlType,
@@ -1685,13 +1694,17 @@ parseFieldConstraints (Just constraintsObj) fieldKey =
     Just (String s) -> map getProperConstraint (splitOn "|" (T.unpack s))
     Just Null ->
       error $
-        "Field constraint for '" <> toString fieldKey <> "' is null. "
+        "Field constraint for '"
+          <> toString fieldKey
+          <> "' is null. "
           <> "This usually means a YAML tag like `!SecondaryKey` or `!CompositeSecondaryKey` was written without quotes — "
           <> "the YAML parser strips the tag and leaves the value as null, silently dropping the constraint. "
           <> "Quote it: \"!SecondaryKey\" or \"!CompositeSecondaryKey <groupName>\""
     Just other ->
       error $
-        "Field constraint for '" <> toString fieldKey <> "' must be a string of '|'-separated constraints, got: "
+        "Field constraint for '"
+          <> toString fieldKey
+          <> "' must be a string of '|'-separated constraints, got: "
           <> show other
 
 toModelList :: Object -> [(String, Object)]

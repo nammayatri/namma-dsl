@@ -15,9 +15,10 @@ import qualified Data.List.NonEmpty as NE
 import Data.Maybe (catMaybes, fromJust, fromMaybe, isJust, isNothing)
 import qualified Data.Text as T
 import qualified Data.Text as Text
---import qualified Debug.Trace as DT
+-- import qualified Debug.Trace as DT
 import NammaDSL.Config (DefaultImports (..), GenerationType (BEAM_QUERIES))
 import NammaDSL.DSL.Parser.Storage (encryptedQueryParamType, fallbackHelper, isFallbackEncryptedType)
+import qualified NammaDSL.DSL.Spec as Spec
 import NammaDSL.DSL.Syntax.Storage
 import NammaDSL.Generator.Haskell.Common (checkForPackageOverrides)
 import NammaDSL.GeneratorCore
@@ -352,8 +353,10 @@ generateDefaultCreateManyQuery storageRead = do
   TH.decsW $ do
     TH.sigDW "createMany" $ do
       TH.forallT [] fungSign $
-        TH.listT ~~ cT dName
-          --> vT "m" ~~ _UnitType
+        TH.listT
+          ~~ cT dName
+          --> vT "m"
+          ~~ _UnitType
     TH.funDW "createMany" $ do
       TH.clauseW [] $
         TH.normalB $
@@ -793,7 +796,8 @@ fallbackDualSearchExp field searchName =
       ]
 
 forceEncryptFallbackParams :: [FieldDef] -> QueryDef -> Writer TH.Stmt
-forceEncryptFallbackParams allFields query =
+forceEncryptFallbackParams allFields query = do
+  tableDef <- ask
   when ("update" `isPrefixOf` query.kvFunction) $
     forM_ query.params $ \qp ->
       unless qp.qpIsBeam $
@@ -807,13 +811,14 @@ forceEncryptFallbackParams allFields query =
               vP (qp.qpName <> "Hash"),
               vP (qp.qpName <> "Plain")
             ]
-            <-- (vE (forceEncryptToTTypeFn field) ~* vE src)
+            <-- (vE (forceEncryptToTTypeFn tableDef.specImports field) ~* vE src)
 
 fallbackTupleLet :: String -> String -> String -> Writer TH.Stmt
-fallbackTupleLet field haskellType valueName =
+fallbackTupleLet field haskellType valueName = do
+  tableDef <- ask
   letTupStmt
     [field <> "Encrypted", field <> "Hash", field <> "Plain"]
-    (vE (toTTypeFn haskellType) ~* vE valueName)
+    (vE (toTTypeFn tableDef.specImports haskellType) ~* vE valueName)
 
 fallbackBeamVar :: String -> String -> String
 fallbackBeamVar field beamName
@@ -823,25 +828,26 @@ fallbackBeamVar field beamName
 
 -- Create queries must call forceEncrypt. A Maybe field uses mapM.
 forceEncryptCreateStmt :: FieldDef -> Writer TH.Stmt
-forceEncryptCreateStmt field =
-  vP (fieldName field) <-- (forceEncryptCreateExp field ~* vE ("tbl" #. fieldName field))
+forceEncryptCreateStmt field = do
+  tableDef <- ask
+  vP (fieldName field) <-- (forceEncryptCreateExp tableDef.specImports field ~* vE ("tbl" #. fieldName field))
 
-forceEncryptCreateExp :: FieldDef -> Q TH.Exp
-forceEncryptCreateExp field =
+forceEncryptCreateExp :: Spec.SpecImports -> FieldDef -> Q TH.Exp
+forceEncryptCreateExp specImports field =
   if isMaybeType (haskellType field)
-    then vE "mapM" ~* vE (fallbackHelper (haskellType field) "forceEncrypt")
-    else vE (fallbackHelper (haskellType field) "forceEncrypt")
+    then vE "mapM" ~* vE (fallbackHelper specImports "forceEncrypt")
+    else vE (fallbackHelper specImports "forceEncrypt")
 
-forceEncryptToTTypeFn :: FieldDef -> String
-forceEncryptToTTypeFn field =
-  fallbackHelper (haskellType field) $
+forceEncryptToTTypeFn :: Spec.SpecImports -> FieldDef -> String
+forceEncryptToTTypeFn specImports field =
+  fallbackHelper specImports $
     if isMaybeType (haskellType field)
       then "forceEncryptToTTypeMb"
       else "forceEncryptToTType"
 
-toTTypeFn :: String -> String
-toTTypeFn haskellType =
-  fallbackHelper haskellType $
+toTTypeFn :: Spec.SpecImports -> String -> String
+toTTypeFn specImports haskellType =
+  fallbackHelper specImports $
     if isMaybeType haskellType
       then "toTTypeMbEncryptedHashedWithFallback"
       else "toTTypeEncryptedHashedWithFallback"

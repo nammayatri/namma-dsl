@@ -1,0 +1,559 @@
+-- | Types of a spec. This is domain-specific quasi-TH in the shape of
+-- the spec. The bricks follow YAML (@imports@, @types@, @enum@,
+-- @fields@, @queries@), not full Haskell TH. There are no kinds,
+-- foralls, classes, or expressions. Names match what a spec author
+-- writes.
+--
+-- The folder @NammaDSL.DSL.Spec@ holds the whole layer:
+--
+-- * "NammaDSL.DSL.Spec" — types
+-- * "NammaDSL.DSL.Spec.Parser" — YAML into Spec
+-- * "NammaDSL.DSL.Spec.Utils" — operations on an already parsed Spec
+-- * "NammaDSL.DSL.Spec.Conversion" — Spec into the current TableDef \/ Apis
+--
+-- 'SpecImport' and 'SpecImports' are wired: Storage imports this module
+-- qualified as @Spec@ and keeps the YAML map on
+-- 'NammaDSL.DSL.Syntax.Storage.TableDef'. Generators still read
+-- 'NammaDSL.DSL.Syntax.Storage.TableDef.imports' as a module list.
+-- Most other types stay commented out so the file still shows the full
+-- shape.
+--
+-- Typing rule. If the generator splices a value as raw text, the leaf
+-- stays Text: SQL types and defaults, embedded transformer expressions
+-- (@|E@), keyMaker, raw Custom instance params. If the parser already
+-- splits a value, or later logic inspects it, the leaf is typed:
+-- Haskell types, enums, imports, constraints, where, kvFunction,
+-- Custom instance names, transformer flags @|I@ @|M@ @|E@.
+--
+-- The map is Storage-oriented for now. The same bricks ('SpecName',
+-- 'SpecImport', 'SpecType', 'SpecEnumArm', 'SpecTypeDecl') extend to API:
+-- API gets its own top type 'SpecApi' and reuses the type and enum leaves.
+-- Endpoints, @hideSecrets@ and @TranslatedText@ are later API leaves.
+--
+-- Transition. Spec lives beside the old structure. Spec is the only YAML
+-- parse of a leaf that has been wired. The old string field is a print of
+-- Spec through Conversion. One leaf is never filled twice from YAML.
+--
+-- Transition order:
+--
+-- 1. This map. Every leaf below is not wired: the types stay in comments,
+--    the parser does not fill them, the generator does not read them.
+-- 2. Wire the three leaves that pay off now: 'SpecImports', 'SpecType',
+--    'SpecEnumArm' \/ 'SpecTypeDecl'. 'SpecImports' is wired: Storage
+--    reads the YAML map through this type. 'SpecType' and enum stay
+--    commented.
+-- 3. Build 'SpecTable' from Storage YAML. Conversion prints the current
+--    'TableDef': qualified type strings, a module list, a comma-separated
+--    enum string. Generators still read 'TableDef'.
+-- 4. Pure tests: Conversion of a parsed Spec matches the current
+--    'TableDef'. Do not run the generator into @src-read-only@.
+-- 5. Switch encryption parser checks to Spec: @Maybe@,
+--    @EncryptedHashedField@, @EncryptedHashedWithFallbackField@, the
+--    fallback module from the spec import, @encryptExisting@.
+-- 6. Switch generators one by one: @generateEnum@, then fields and query
+--    params, then HideSecrets.
+-- 7. Drop an old string field only when no remaining reader needs it.
+-- 8. API 'TypeObject' \/ 'TypesInfo' move to the same bricks.
+--    'SpecEndpoint' is the next layer.
+--
+-- A leaf is wired as follows: the type is already on the map; the parser
+-- fills Spec; Conversion prints the old field; readers switch one by one;
+-- the old field is removed last.
+module NammaDSL.DSL.Spec
+  ( SpecImport (..),
+    SpecImports (..),
+  )
+where
+
+import Data.Default (Default (..))
+import Data.Text (Text)
+import GHC.Generics (Generic)
+import Prelude
+
+-- ---------------------------------------------------------------------------
+-- Shared bricks. Storage and API both use these.
+-- ---------------------------------------------------------------------------
+
+-- | A local or already qualified name.
+-- YAML writes @Person@ or @Domain.Types.Person@.
+-- not wired
+--
+-- data SpecName
+--   = SpecLocal Text
+--   | SpecQualified Text Text
+--   deriving (Eq, Show)
+
+-- | One row of the imports map.
+-- YAML:
+--
+-- > imports:
+-- >   Person: Domain.Types.Person
+-- >   EncryptedHashedWithFallbackField: Kernel.External.Encryption.WithFallback
+--
+-- TableDef.imports stays a list of modules for generators.
+-- The YAML map lives here as SpecImports.
+data SpecImport = SpecImport
+  { alias :: Text,
+    moduleName :: Text
+  }
+  deriving (Eq, Show, Generic)
+
+-- | Name-to-module map from the spec.
+-- Qualifying a type looks up this map. The config default map stays a
+-- fallback beside it, as makeTypeQualified already did.
+-- The fallback type's module comes from here, without stripping the
+-- suffix .EncryptedHashedWithFallbackField.
+newtype SpecImports = SpecImports [SpecImport]
+  deriving (Eq, Show, Generic)
+
+instance Default SpecImports where
+  def = SpecImports []
+
+-- | A simplified type in the shape of a YAML type string.
+-- The spec writes a Haskell type as text:
+-- @Maybe (EncryptedHashedWithFallbackField e Text)@,
+-- @Id Person@, @"[Badges]"@, @"Maybe [ServiceTierType]"@.
+-- Maybe, Id and NonEmpty are ordinary SpecApp; they get no constructors
+-- of their own until the spec needs them.
+-- API later distinguishes !Text and TranslatedText with a separate leaf
+-- or a mark on SpecType; this map is Storage for now.
+-- not wired
+--
+-- data SpecType
+--   = SpecCon SpecName
+--   | SpecVar Text
+--   | SpecApp SpecType SpecType
+--   | SpecList SpecType
+--   | SpecTuple [SpecType]
+--   deriving (Eq, Show)
+
+-- | One enum constructor.
+-- YAML already accepts a list; a legacy comma or pipe string parses to
+-- the same list:
+--
+-- > DocumentType:
+-- >   enum:
+-- >     - DriverLicense
+-- >     - UploadProfile: (Id Image)
+-- > VersionMetadata:
+-- >   enum: "DLMetadata DLVersionMetadata, RCMetadata RCVersionMetadata"
+--
+-- readEnum currently joins the list back into a comma string, and
+-- TypeObject stores that string as a field named "enum".
+-- not wired
+--
+-- data SpecEnumArm = SpecEnumArm
+--   { constructor :: Text,
+--     payload :: Maybe SpecType
+--   }
+--   deriving (Eq, Show)
+
+-- | YAML @recordType@: Data, NewType, Type.
+-- not wired
+--
+-- data SpecRecordKind
+--   = SpecData
+--   | SpecNewtype
+--   | SpecSynonym
+--   deriving (Eq, Show)
+
+-- | YAML @derive@ \/ @derive'@. The parser splits the comma string;
+-- each name is a class or instance the generator emits.
+-- not wired
+--
+-- data SpecDerive = SpecDerive
+--   { instances :: [SpecName],
+--     overrideDefaults :: Bool
+--   }
+--   deriving (Eq, Show)
+
+-- | A declaration from the @types@ section.
+-- An enum is no longer encoded as a fake field named "enum".
+-- API later adds @hideSecrets@ \/ @forceKeepSecrets@ to the same
+-- declaration; HideSecrets then reads SpecEnumArm.payload.
+-- not wired
+--
+-- data SpecTypeDecl
+--   = SpecRecord
+--       { typeName :: Text,
+--         kind :: SpecRecordKind,
+--         recordFields :: [(Text, SpecType)],
+--         derive :: SpecDerive
+--       }
+--   | SpecEnum
+--       { typeName :: Text,
+--         kind :: SpecRecordKind,
+--         arms :: [SpecEnumArm],
+--         derive :: SpecDerive
+--       }
+--   | SpecSynonym
+--       { typeName :: Text,
+--         rhs :: SpecType,
+--         derive :: SpecDerive
+--       }
+--   deriving (Eq, Show)
+
+-- ---------------------------------------------------------------------------
+-- Storage: field, beam, transformer, constraint.
+-- ---------------------------------------------------------------------------
+
+-- | @fromTType@ \/ @toTType@. The YAML suffixes are parse flags, not
+-- raw text:
+--
+-- * @|I@ qualifies a bare name through SpecImports
+-- * @|M@ is monadic, otherwise pure
+-- * @|E@ means the body is an embedded expression
+-- * @|ME@ \/ @|EM@ combine those flags
+--
+-- After parsing, @|I@ is gone: the name is already qualified.
+-- A function body is SpecName. An embedded body stays Text, because
+-- the generator splices that expression raw.
+-- not wired
+--
+-- data SpecTransformer = SpecTransformer
+--   { body :: SpecTransformerBody,
+--     kind :: SpecTransformerKind
+--   }
+--   deriving (Eq, Show)
+--
+-- data SpecTransformerBody
+--   = SpecTransformerFun SpecName
+--   | SpecTransformerExp Text
+--   deriving (Eq, Show)
+--
+-- data SpecTransformerKind
+--   = SpecPureT
+--   | SpecMonadicT
+--   deriving (Eq, Show)
+
+-- | YAML @constraints@: PrimaryKey, SecondaryKey, "!SecondaryKey",
+-- NotNull, CompositeSecondaryKey, SecondaryKeyPartial.
+-- FieldConstraint is already an ADT; this is the same shape under the
+-- spec name.
+-- not wired
+--
+-- data SpecConstraint
+--   = SpecPrimaryKey
+--   | SpecSecondaryKey
+--   | SpecNotNull
+--   | SpecForced SpecConstraint
+--   | SpecCompositeSecondaryKey Text
+--   | SpecSecondaryKeyPartial [(Text, Text)]
+--   deriving (Eq, Show)
+
+-- | Field relation. Currently written as a suffix on the type:
+-- @Id Ride|WithId@.
+-- not wired
+--
+-- data SpecRelation
+--   = SpecOneToOne
+--   | SpecMaybeOneToOne
+--   | SpecOneToMany
+--   | SpecWithId Bool Bool
+--   | SpecWithIdStrict Bool Bool
+--   deriving (Eq, Show)
+
+-- | One beam column. For an encrypted field with no manual beamFields,
+-- the parser itself emits fooEncrypted + fooHash.
+-- sqlType and default stay text: they are SQL, not a Haskell type.
+-- not wired
+--
+-- data SpecBeamField = SpecBeamField
+--   { beamName :: Text,
+--     haskellType :: SpecType,
+--     beamType :: SpecType,
+--     sqlType :: Text,
+--     constraints :: [SpecConstraint],
+--     defaultVal :: Maybe Text,
+--     extractors :: [Text],
+--     toTType :: Maybe SpecTransformer,
+--     isEncrypted :: Bool
+--   }
+--   deriving (Eq, Show)
+
+-- | A table field. YAML:
+--
+-- > certificateNumber: Maybe (EncryptedHashedWithFallbackField e Text)
+-- > preferredSecondarySpecialLocIds: "[(Id SpecialLocation)]"
+--
+-- FieldDef.haskellType is currently String.
+-- encryptExisting, EncryptedHashedField autosplit and fallback read the
+-- head of SpecType and the module from SpecName.
+-- not wired
+--
+-- data SpecField = SpecField
+--   { fieldName :: Text,
+--     haskellType :: SpecType,
+--     beamFields :: [SpecBeamField],
+--     fromTType :: Maybe SpecTransformer,
+--     isEncrypted :: Bool,
+--     relation :: Maybe SpecRelation,
+--     relationalTable :: Maybe Text
+--   }
+--   deriving (Eq, Show)
+
+-- ---------------------------------------------------------------------------
+-- Storage: query, cached query, index, instance, config pilot.
+-- ---------------------------------------------------------------------------
+
+-- | A query or cached-query parameter.
+-- For an encrypted field the argument type is the encrypted view:
+-- EncryptedHashedField e a -> EncryptedHashed a.
+-- That is a SpecType rewrite, not a string replace.
+-- not wired
+--
+-- data SpecQueryParam = SpecQueryParam
+--   { paramName :: Text,
+--     paramType :: SpecType,
+--     isBeam :: Bool
+--   }
+--   deriving (Eq, Show)
+
+-- | YAML @where@ already parses into WhereClause.
+-- This is the same shape; the parameter carries SpecType.
+-- not wired
+--
+-- data SpecWhere
+--   = SpecWhereEmpty
+--   | SpecWhereLeaf SpecQueryParam (Maybe SpecOperator)
+--   | SpecWhereOp SpecOperator [SpecWhere]
+--   deriving (Eq, Show)
+--
+-- data SpecOperator
+--   = SpecAnd
+--   | SpecOr
+--   | SpecIn
+--   | SpecEq
+--   | SpecGt
+--   | SpecLt
+--   | SpecGte
+--   | SpecLte
+--   | SpecNot SpecOperator
+--   deriving (Eq, Show)
+--
+-- data SpecOrder = SpecAsc | SpecDesc
+--   deriving (Eq, Show)
+
+-- | YAML @queries@:
+--
+-- > findAllByDriverId:
+-- >   kvFunction: findAllWithKV
+-- >   where: driverId
+--
+-- The generator branches on kvFunction (@update@ prefix, findOne vs
+-- findAll). typeConstraint is parsed as a Haskell type when present.
+-- not wired
+--
+-- data SpecQuery = SpecQuery
+--   { queryName :: Text,
+--     kvFunction :: SpecName,
+--     params :: [SpecQueryParam],
+--     whereClause :: SpecWhere,
+--     orderBy :: Maybe (Text, SpecOrder),
+--     takeFullObjectAsInput :: Bool,
+--     typeConstraint :: Maybe SpecType
+--   }
+--   deriving (Eq, Show)
+
+-- | YAML @cachedQueries@. keyMaker stays Text: the generator splices
+-- the function name. typeConstraint is a Haskell type and is typed.
+-- not wired
+--
+-- data SpecCachedQuery = SpecCachedQuery
+--   { cachedName :: Text,
+--     withCrossAppRedis :: Bool,
+--     typeConstraint :: Maybe SpecType,
+--     cacheDataType :: SpecCacheReturn,
+--     keyMaker :: Maybe Text,
+--     keyParams :: [SpecCacheParam],
+--     dbQuery :: Text,
+--     dbQueryParams :: [SpecCacheParam],
+--     paramsOrder :: Maybe [Text],
+--     queryType :: SpecCacheQueryType
+--   }
+--   deriving (Eq, Show)
+--
+-- data SpecCacheParam
+--   = SpecCacheVar Text SpecType
+--   | SpecCacheConst Text SpecCacheConstType
+--   deriving (Eq, Show)
+--
+-- data SpecCacheConstType
+--   = SpecPString
+--   | SpecPInt
+--   | SpecPBool
+--   | SpecPDouble
+--   | SpecPImported
+--   deriving (Eq, Show)
+--
+-- data SpecCacheReturn = SpecCacheOne | SpecCacheArray
+--   deriving (Eq, Show)
+--
+-- data SpecCacheQueryType
+--   = SpecFindAndCache
+--   | SpecFindOnly
+--   | SpecCacheOnly
+--   | SpecDeleteCache
+--   deriving (Eq, Show)
+
+-- | @extraIndexes@ and default indexes. Column names stay text.
+-- not wired
+--
+-- data SpecIndex = SpecIndex
+--   { indexName :: Text,
+--     columns :: [Text],
+--     unique :: Bool
+--   }
+--   deriving (Eq, Show)
+
+-- | @beamInstance@ \/ @domainInstance@.
+-- The parser already splits
+-- @Custom Kernel.Beam.Lib.UtilsTH.mkBeamInstancesForEnumAndList \<Status\>@
+-- into a function name, an optional type, and leftover params.
+-- Leftover params stay Text: the generator splices them raw.
+-- not wired
+--
+-- data SpecInstance
+--   = SpecMakeTableInstances
+--   | SpecMakeTableInstancesGenericSchema
+--   | SpecMakeTableInstancesWithTModifier Text
+--   | SpecCustom SpecName (Maybe SpecName) Text
+--   deriving (Eq, Show)
+
+-- | YAML @configPilot@. Query names and dimensions stay text.
+-- not wired
+--
+-- data SpecConfigPilot = SpecConfigPilot
+--   { configType :: Text,
+--     fetchQuery :: Text,
+--     returnType :: SpecConfigReturn,
+--     filterDimensions :: [Text],
+--     configDomain :: Maybe Text,
+--     queryModule :: Maybe Text,
+--     fetchQueryArgs :: Maybe Text
+--   }
+--   deriving (Eq, Show)
+--
+-- data SpecConfigReturn = SpecConfigMaybe | SpecConfigList
+--   deriving (Eq, Show)
+
+-- | YAML @extraOperations@.
+-- not wired
+--
+-- data SpecExtraOperation
+--   = SpecExtraQueryFile
+--   | SpecExtraDomainTypeFile
+--   | SpecExtraCachedQueryFile
+--   | SpecGenerateIndexes
+--   | SpecNoDefaultIndexes
+--   deriving (Eq, Show)
+
+-- ---------------------------------------------------------------------------
+-- Storage: table.
+-- ---------------------------------------------------------------------------
+
+-- | Top-level Storage spec. Follows YAML: imports, tableName, types,
+-- fields, queries, constraints, encryptExisting, extraOperations.
+--
+-- YAML IffcoTokioInsurance: the imports map,
+-- types.IffcoTokioInsuranceStatus.enum, fields.certificateNumber,
+-- encryptExisting, queries.
+--
+-- This is currently TableDef, with strings in the leaves.
+-- not wired
+--
+-- data SpecTable = SpecTable
+--   { nameHaskell :: Text,
+--     nameSql :: Text,
+--     imports :: SpecImports,
+--     importPackageOverrides :: [(Text, Text)],
+--     types :: [SpecTypeDecl],
+--     fields :: [SpecField],
+--     queries :: [SpecQuery],
+--     cachedQueries :: [SpecCachedQuery],
+--     excludedDefaultQueries :: [Text],
+--     defaultQueryTypeConstraint :: Maybe SpecType,
+--     primaryKey :: [Text],
+--     secondaryKey :: [[Text]],
+--     secondaryKeyPartial :: [[(Text, Text)]],
+--     derives :: [SpecName],
+--     beamInstance :: [SpecInstance],
+--     domainInstance :: [SpecInstance],
+--     extraOperations :: [SpecExtraOperation],
+--     indexes :: [SpecIndex],
+--     configPilot :: Maybe SpecConfigPilot,
+--     encryptExisting :: [Text]
+--   }
+--   deriving (Eq, Show)
+
+-- ---------------------------------------------------------------------------
+-- API: the same bricks, a different top type.
+-- This whole layer stays not wired until the Storage leaves are wired.
+-- ---------------------------------------------------------------------------
+
+-- | An API type field. Translatable text is TranslatedText; data is
+-- marked !Text. On SpecType that is a later API leaf.
+-- not wired
+--
+-- data SpecApiField = SpecApiField
+--   { apiFieldName :: Text,
+--     apiFieldType :: SpecType,
+--     textKind :: SpecTextKind
+--   }
+--   deriving (Eq, Show)
+--
+-- data SpecTextKind
+--   = SpecPlainType
+--   | SpecBangText
+--   | SpecTranslatedText
+--   deriving (Eq, Show)
+
+-- | API type declaration: shared SpecTypeDecl plus hideSecrets \/
+-- forceKeepSecrets.
+-- not wired
+--
+-- data SpecApiTypeDecl = SpecApiTypeDecl
+--   { decl :: SpecTypeDecl,
+--     hideSecrets :: [Text],
+--     forceKeepSecrets :: [Text]
+--   }
+--   deriving (Eq, Show)
+
+-- | An endpoint. The API parser already splits method, path captures
+-- and query params. Auth, request and response types are later leaves.
+-- not wired
+--
+-- data SpecEndpoint = SpecEndpoint
+--   { endpointName :: Text,
+--     method :: SpecHttpMethod,
+--     path :: [SpecUrlPart],
+--     responseType :: SpecType
+--   }
+--   deriving (Eq, Show)
+--
+-- data SpecHttpMethod
+--   = SpecGET
+--   | SpecPOST
+--   | SpecPUT
+--   | SpecDELETE
+--   deriving (Eq, Show)
+--
+-- data SpecUrlPart
+--   = SpecUnitPath Text
+--   | SpecCapture Text SpecType
+--   | SpecQueryParam Text SpecType Bool
+--   deriving (Eq, Show)
+
+-- | Top-level API spec. imports and types are the same bricks as
+-- SpecTable.
+-- not wired
+--
+-- data SpecApi = SpecApi
+--   { moduleName :: Text,
+--     apiPrefix :: Maybe Text,
+--     imports :: SpecImports,
+--     types :: [SpecApiTypeDecl],
+--     hideSecretsMapping :: [(SpecName, SpecName)],
+--     endpoints :: [SpecEndpoint]
+--   }
+--   deriving (Eq, Show)

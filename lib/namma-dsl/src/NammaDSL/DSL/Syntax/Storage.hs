@@ -7,6 +7,7 @@ import Data.Map (Map)
 import Data.Set (Set)
 import GHC.Generics (Generic)
 import NammaDSL.Config (GenerationType)
+import qualified NammaDSL.DSL.Spec as Spec
 import NammaDSL.DSL.Syntax.Common
 import NammaDSL.GeneratorCore
 import Prelude
@@ -62,6 +63,7 @@ data TableDef = TableDef
     tableNameSql :: String,
     fields :: [FieldDef],
     imports :: [String],
+    specImports :: Spec.SpecImports,
     importPackageOverrides :: Map String String,
     queries :: [QueryDef],
     defaultQueryTypeConstraint :: Maybe String,
@@ -85,7 +87,7 @@ data TableDef = TableDef
   deriving (Show, Generic)
 
 instance Default TableDef where
-  def = TableDef mempty mempty [] [] mempty [] Nothing [] [] [] [] [] Nothing False [] Nothing [MakeTableInstances] [] [] def [] Nothing []
+  def = TableDef mempty mempty [] [] def mempty [] Nothing [] [] [] [] [] Nothing False [] Nothing [MakeTableInstances] [] [] def [] Nothing []
 
 data CachedQueryDef = CachedQueryDef
   { cQueryName :: String,
@@ -103,7 +105,7 @@ data CachedQueryDef = CachedQueryDef
 
 data Param = Constant String ParamConstantType | Variable String String deriving (Show, Generic, Eq) -- Variable Name Type -- Constant Value Type
 
---might require later for embedded constants in beam queries ?
+-- might require later for embedded constants in beam queries ?
 data ParamConstantType = PString | PInt | PBool | PDouble | PImportedData deriving (Show, Generic, Eq)
 
 data CQReturnType = CArray | COne deriving (Show, Eq)
