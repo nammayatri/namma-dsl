@@ -726,11 +726,15 @@ checkReadEnum = do
   check "parentheses around Maybe pass" (readEnum (String "Foo (Maybe (Id Image))")) "Foo (Maybe (Id Image))"
   check "three plain fields pass" (readEnum (String "SingleLineImage Text Int Int")) "SingleLineImage Text Int Int"
   check "a pipe-separated enum passes" (readEnum (String "A AType | B (Id Image)")) "A AType | B (Id Image)"
+  check "a list payload passes" (readEnum (String "MultiSelectedOption [Text]")) "MultiSelectedOption [Text]"
+  check "parentheses around Maybe of a list pass" (readEnum (String "Foo (Maybe [Image])")) "Foo (Maybe [Image])"
   raises "UploadProfile Id Image" "(Id Image)"
   raises "Foo Maybe Text" "(Maybe Text)"
   raises "Names NonEmpty Text" "(NonEmpty Text)"
   raises "Foo Maybe (Id Image)" "(Maybe (Id Image))"
   raises "C Kernel.Types.Id.Id Image" "(Kernel.Types.Id.Id Image)"
+  raises "Foo Maybe [Image]" "(Maybe [Image])"
+  raises "Foo Maybe[Image]" "(Maybe [Image])"
   where
     arm name payload = Object (KM.singleton (fromText name) (String payload))
     raises src needle = do
