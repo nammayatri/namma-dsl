@@ -5,7 +5,11 @@ This tutorial provides a comprehensive guide to understanding and working with t
 #### Contents:
   - [Creating YAML Files](#creating-yaml-files)
   - [Api DSL](#api-dsl)
+    - [hideSecrets](#hidesecrets)
   - [Storage DSL](#storage-dsl)
+    - [PII field names](#pii-field-names)
+    - [Encrypted fields](#encrypted-fields)
+    - [encryptExisting](#encryptexisting)
 
 # Creating YAML Files
 
@@ -46,6 +50,7 @@ This tutorial provides a comprehensive guide to understanding and working with t
 - `imports`: Used for importing predefined types.
 - `importPackageOverrides`: Used to override import packages [See More](#import-package-override)
 - `module`: Specifies the name of the module.
+- `hideSecretsMapping`: Points at `HideSecrets` instances that are already written by hand. [See More](#hidesecrets)
 
   **Note:** In case of dashboard APIs, all APIs in the module have the same API prefix, by default it is `module` converted to camel case.
 - `apiPrefix`: overwrite default API prefix for main and helper dashboard API (optional, specific for dashboard).
@@ -101,6 +106,7 @@ This tutorial provides a comprehensive guide to understanding and working with t
       - {fieldName}: {fieldType}
       - derive: "'HideSecrets"
     ```
+    Dashboard request types that drop PII from the audit copy use `hideSecrets` and `forceKeepSecrets`. [See More](#hidesecrets)
 - `apis`: Contains all the APIs in the following format:
     - `{httpMethod}` (HTTP method GET | POST | PUT | DELETE)
         - `endpoint`: API path
@@ -232,6 +238,65 @@ Add `apiType: WEBHOOK` to an API block to prefix its endpoint with `/webhook`
             type: Kernel.Types.APISuccess.APISuccess
 ```
 
+#### hideSecrets
+
+Dashboard request bodies are copied into the transaction table. `hideSecrets` lists the fields that copy drops. The generator builds an audit type and a `HideSecrets` instance from that list.
+
+`hideSecrets` and `forceKeepSecrets` are lists of field names. A YAML list or a comma-separated string both work.
+
+```yaml
+AddRidePayoutAccountNumberReq:
+  - driverMobileNumber: Text
+  - driverMobileNumberCountryCode: Text
+  - driverName: Maybe Text
+  - accountNumber: Maybe Text
+  - ifscCode: Maybe Text
+  - bankName: Maybe Text
+  - vehicleRegistrationNumber: Text
+  - hideSecrets: [driverMobileNumber, driverName, accountNumber, ifscCode]
+```
+
+Generated code:
+
+```haskell
+data AddRidePayoutAccountNumberTReq = AddRidePayoutAccountNumberTReq
+  { driverMobileNumberCountryCode :: Kernel.Prelude.Text,
+    bankName :: Kernel.Prelude.Maybe Kernel.Prelude.Text,
+    vehicleRegistrationNumber :: Kernel.Prelude.Text,
+    vehicleBalance :: Kernel.Prelude.Maybe Kernel.Types.Common.HighPrecMoney,
+    vehicleBalanceAdjustmentPercentage :: Kernel.Prelude.Maybe Kernel.Types.Common.Centesimal
+  }
+
+instance Kernel.Types.HideSecrets.HideSecrets AddRidePayoutAccountNumberReq where
+  type ReqWithoutSecrets AddRidePayoutAccountNumberReq = AddRidePayoutAccountNumberTReq
+  hideSecrets (AddRidePayoutAccountNumberReq {..}) = (AddRidePayoutAccountNumberTReq {..})
+```
+
+A name that ends in `Req` becomes `TReq` (`AadhaarCardReq` → `AadhaarCardTReq`). Any other name gets a trailing `T`.
+
+A field whose name matches the [PII field names](#pii-field-names) list, on a type reached from an audited request, must appear in `hideSecrets`. If the value is kept in the audit copy on purpose, put the name in `forceKeepSecrets`:
+
+```yaml
+PassOrganizationUpdateReq:
+  - name: Text
+  - address: Maybe Text
+  - forceKeepSecrets: [address]
+```
+
+Nested records, `Maybe`, and lists are followed: a nested type gets its own audit type, `Maybe` uses `hideSecrets <$>`, a list uses `map hideSecrets`. A payload declared in the same spec is stored as that audit type. A payload from outside the spec keeps its own type.
+
+Checks run on types reached from request or multipart bodies of non-GET endpoints. `auditRequestBody: false` drops that endpoint from the check.
+
+A sum does not take `hideSecrets` or `forceKeepSecrets`; put the lists on its payload records. A `recordType: Type` synonym does not take them either; put the lists on the inner type.
+
+When a `HideSecrets` instance is already written by hand, name the type in `hideSecretsMapping` at module level. The generator does not emit that instance. An audit copy it does build stores the right-hand name and calls `hideSecrets`. A mapped type does not take `hideSecrets` or `forceKeepSecrets`.
+
+```yaml
+hideSecretsMapping:
+  - MembershipFeeCreateReq: MembershipFeeCreateReq
+  - FCMConfigUpdateReq: FCMConfigUpdateTReq
+```
+
 #### Api Auth
 - AdminTokenAuth
 - ApiTokenAuth
@@ -267,6 +332,7 @@ Add `apiType: WEBHOOK` to an API block to prefix its endpoint with `/webhook`
 - `{dataTypeName}`: Specifies the name of the module.
   - `tableName`: Optional name of the table, It takes the snake_case of the `dataTypeName` if not defined.
   - `fields`: Lists all fields of the table with Haskell type. [See More](#fields)
+  - `encryptExisting`: Domain fields whose leftover plaintext column is still in the table. [See More](#encryptexisting)
   - `constraints`: PrimaryKey | SecondaryKey | NotNull | AUTOINCREMENT | CompositeSecondaryKey \<group\> | SecondaryKeyPartial \<field:value[,field:value...]\> [See More](#generating-sql-indexes-or-unique-constraints)
   - `importPackageOverrides`: Used to override import packages [See More](#import-package-override)
   - `types`: User-defined types, similar to API types. [See More](#complex-types)
@@ -394,6 +460,147 @@ import "dashboard-api" Domain.Types.DataType1
 
 - If we want Imported Data type on domain side and corresponding *Id* on the beam side you we use the [WithId extensions](#withid-extensions) with the type definition.
 
+- Encrypted PII uses `EncryptedHashedField`. While the old plaintext column is still in the table, use `EncryptedHashedWithFallbackField` together with `encryptExisting`. [See More](#encrypted-fields)
+
+---
+
+#### PII field names
+
+A new or changed storage spec cannot introduce a PII-named field as plaintext: `Text`, `String`, `ByteString`, a list of those, or `Maybe` / `NonEmpty` around them. Fields already present in HEAD stay as they are.
+
+A name matches when its camelCase tokens are a suffix of the field: `panNumber` matches, `customerMobileNumber` matches `mobileNumber`, `panImageId` and `mobileCountryCode` do not.
+
+The built-in list lives in `NammaDSL.DSL.Parser.Pii` (`piiFieldNames`). Examples: `email`, `mobileNumber`, `panNumber`, `gstNumber`, `certificateNumber`.
+
+`_extraPiiFieldNames` in the dhall storage config only adds names. An empty list adds nothing. The extra names use the same suffix rule.
+
+```dsl-config.dhall
+  , _extraPiiFieldNames = [] : List Text
+```
+
+Write the field as `EncryptedHashedField e Text` or `Maybe (EncryptedHashedField e Text)`. While leftover plaintext is still stored, write `EncryptedHashedWithFallbackField` and list the field in `encryptExisting`.
+
+`NotEncryptedField` is a YAML mark for a PII-named value that stays plaintext. It becomes `Text` before generation, and the generator prints a warning:
+
+```yaml
+fields:
+  panImageId: Text
+  supportDeskEmail: NotEncryptedField
+```
+
+`Maybe NotEncryptedField` becomes `Maybe Text`. `EncryptedHashedField`, `EncryptedField` and `DbHash` pass the PII check.
+
+---
+
+#### Encrypted fields
+
+Import the type in the spec:
+
+```yaml
+imports:
+  EncryptedHashedField: Kernel.External.Encryption
+```
+
+```yaml
+fields:
+  panNumber: Maybe (EncryptedHashedField e Text)
+  documentNumber: EncryptedHashedField e Text
+```
+
+The domain type keeps one field. Beam splits it into `{field}Encrypted` and `{field}Hash`. `Maybe` on the domain field makes both columns nullable.
+
+```haskell
+panNumberEncrypted :: B.C f (Kernel.Prelude.Maybe Kernel.Prelude.Text)
+panNumberHash :: B.C f (Kernel.Prelude.Maybe Kernel.External.Encryption.DbHash)
+```
+
+Default `fromTType` rebuilds `EncryptedHashed`. A strict field uses the constructor; a `Maybe` field uses `<$>` and `<*>`:
+
+```haskell
+panNumber = EncryptedHashed <$> (Encrypted <$> panNumberEncrypted) <*> panNumberHash
+mobileNumber = EncryptedHashed (Encrypted mobileNumberEncrypted) mobileNumberHash
+```
+
+A find by the domain field takes plaintext `Text`. The generator hashes it and searches the hash column. `Hash|B` still takes `DbHash` and searches that column directly.
+
+```yaml
+queries:
+  findByPanCardNumber:
+    kvFunction: findOneWithKV
+    where: panCardNumber
+  findByPanCardNumberHash:
+    kvFunction: findOneWithKV
+    where: panCardNumberHash|B
+```
+
+```haskell
+findByPanCardNumber panCardNumber = do
+  panCardNumberHash <- getDbHash panCardNumber
+  findOneWithKV [Se.Is Beam.panCardNumberHash $ Se.Eq panCardNumberHash]
+
+findByPanCardNumberHash panCardNumberHashBeam =
+  findOneWithKV [Se.Is Beam.panCardNumberHash $ Se.Eq panCardNumberHashBeam]
+```
+
+An update argument still holds `EncryptedHashed Text` (or `Maybe` of that), because the domain field is polymorphic in `e`.
+
+Changing a YAML type from `Text` to `EncryptedHashedField` without `encryptExisting` treats the table as already migrated: reads expect ciphertext and hash.
+
+---
+
+#### encryptExisting
+
+Use this while the old plaintext column is still in the table. The YAML type is `EncryptedHashedWithFallbackField`, and the same field name is listed in `encryptExisting`. The two must appear together.
+
+```yaml
+imports:
+  EncryptedHashedWithFallbackField: Kernel.External.Encryption.WithFallback
+
+FareAlertSubscription:
+  fields:
+    id: Id FareAlertSubscription
+    email: EncryptedHashedWithFallbackField e Text
+  encryptExisting:
+    - email
+  constraints:
+    id: PrimaryKey
+    emailHash: "!SecondaryKey"
+  queries:
+    findAllByMerchantOperatingCityIdAndAlertTypeAndEmail:
+      kvFunction: findAllWithKV
+      where:
+        and: [merchantOperatingCityId, alertType, email]
+```
+
+The domain keeps one field. Beam has three columns: `{field}Encrypted`, `{field}Hash`, and the leftover column under the old name. All three stay nullable while leftover exists, including a strict domain field whose old column was `NOT NULL`. The SQL generator emits `DROP NOT NULL` for those columns without requiring a default.
+
+`fromTType` and `toTType` are inverses. `fromTType` builds the fallback value from the three columns and does not encrypt. `toTType` writes leftover back when the value is still plaintext, so a skipped migration keeps the data.
+
+Create calls `forceEncrypt` (`mapM forceEncrypt` for a `Maybe` field). Update calls `forceEncryptToTType` or `forceEncryptToTTypeMb` and writes encrypted, hash, and leftover. Those queries take `EncFlow`.
+
+```haskell
+create tbl = do
+  email <- Kernel.External.Encryption.WithFallback.forceEncrypt tbl.email
+  createWithKV (tbl{Domain.Types.FareAlertSubscription.email = email})
+
+findAllByMerchantOperatingCityIdAndAlertTypeAndEmail merchantOperatingCityId alertType email = do
+  emailHash <- getDbHash email
+  findAllWithKV
+    [ Se.And
+        [ Se.Is Beam.merchantOperatingCityId $ Se.Eq (Kernel.Types.Id.getId merchantOperatingCityId),
+          Se.Is Beam.alertType $ Se.Eq alertType,
+          Se.Or [Se.Is Beam.emailHash $ Se.Eq (Kernel.Prelude.Just emailHash), Se.Is Beam.email $ Se.Eq (Kernel.Prelude.Just email)]
+        ]
+    ]
+```
+
+A find by the domain field takes plaintext `Text`, hashes it, and matches the hash column or the leftover column. After leftover is dropped, `where: email` hashes the plaintext and searches the hash column. `{field}Hash|B` still works.
+
+A handwritten Extra query that writes the field must call the same `forceEncrypt` helpers.
+
+`beamFields` for the same name is an error: `encryptExisting` is the description of those columns. Do not put `SecondaryKey` on the leftover column.
+
+When leftover is gone, change the YAML type back to `EncryptedHashedField e Text` and remove the name from `encryptExisting`. Domain reads then use ordinary `decrypt`.
 
 ---
 
@@ -654,6 +861,7 @@ import "dashboard-api" Domain.Types.DataType1
   ```
 - Fields that are used in params and where clause can be of 3 types:
    - Domain Type Fields: Normal fields in the domain type. On this fields domain to beam convertion function will be applied.
+   - An encrypted domain field in a find `where` takes plaintext `Text`. The generator hashes it and searches the hash column. `encryptExisting` also matches leftover. `{field}Hash|B` still takes `DbHash`. [See More](#encrypted-fields)
    - Beam Type Fields: We can directly pass beam type fields to params and where clause by adding a **|B**
      Example:
      ```
@@ -1009,7 +1217,7 @@ findOnlyQuery id createdAt requestId something = do
 - Beam tables are not created for this types.
 - `fromTType` must be mentioned for complex types excluding enums.
 - These are generally enums and small types which are used in the main Data type.
-- To make Enum use `enum` keyword. An enum longer than 300 characters is a list, one constructor per line. `Id`, `Maybe` and `NonEmpty` in a payload are parenthesized (`UploadProfile: (Id Image)`). See the API `enum` section.
+- To make Enum use `enum` keyword. An enum longer than 300 characters is a list, one constructor per line. `Id`, `Maybe` and `NonEmpty` in a payload are parenthesized (`UploadProfile: (Id Image)`). A list payload stays as written (`[Text]`). See the API `enum` section.
 - To derive use `derive` keyword. Most of the required deriving are already included but if any extra required user can add using it.
 - To override default derives use `derive'` keyword.
 - To make newtype or type instead of data use `recordType: NewType | Data (Default) | Type`

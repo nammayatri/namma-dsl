@@ -19,7 +19,7 @@ import NammaDSL.Config (ApiKind (..))
 import NammaDSL.DSL.Parser.API (apiParser')
 import NammaDSL.DSL.Parser.Enum (readEnum)
 import NammaDSL.DSL.Parser.HideSecrets (checkHideSecrets, hideSecretsExtensions)
-import NammaDSL.DSL.Parser.Pii (expandNotEncryptedField, isPiiFieldName, isPiiFieldNameWith, notEncryptedPlaintextWarning, plaintextPiiFields)
+import NammaDSL.DSL.Parser.Pii (expandNotEncryptedField, isPiiFieldNameWith, notEncryptedPlaintextWarning, plaintextPiiFields)
 import NammaDSL.DSL.Parser.Storage (defaultEncryptedBeamTypes, defaultEncryptedFromTType, defaultEncryptedToTTypes, defaultFallbackFromTType, encryptExistingBeamError, encryptExistingTypeError, fallbackDomainType, fallbackWithoutEncryptExistingError, legacyDecQueryParamError)
 import NammaDSL.DSL.Syntax.API (ApiRead (..), TypeObject (..), apiTypes, hideSecretsMapping, types)
 import NammaDSL.DSL.Syntax.Common (RecordType (..))
@@ -247,6 +247,9 @@ checkDashboardAuthCustomDir =
       unless (got == want) $
         fail (msg <> "\n got:  " <> got <> "\n want: " <> want)
 
+isPiiFieldName :: T.Text -> Bool
+isPiiFieldName = isPiiFieldNameWith []
+
 -- Floor names are a camelCase suffix. Extra names only add to that floor.
 -- A field already in the grandfather set is an old column and is left alone.
 checkPiiFieldNames :: IO ()
@@ -265,8 +268,21 @@ checkPiiFieldNames = do
   check "the floor still matches when the extra list is empty" (isPiiFieldNameWith [] "email") True
   check "new plain Text is rejected" (bad "panNumber" "Text") True
   check "new Maybe Text is rejected" (bad "email" "Maybe Text") True
+  check "new String is rejected" (bad "email" "String") True
+  check "new Maybe String is rejected" (bad "email" "Maybe String") True
+  check "new [Text] is rejected" (bad "email" "[Text]") True
+  check "new Maybe [Text] is rejected" (bad "email" "Maybe [Text]") True
+  check "new [String] is rejected" (bad "mobileNumber" "[String]") True
+  check "new ByteString is rejected" (bad "apiKey" "ByteString") True
+  check "new Maybe ByteString is rejected" (bad "apiKey" "Maybe ByteString") True
+  check "new ShortByteString is rejected" (bad "qrToken" "ShortByteString") True
+  check "new NonEmpty Text is rejected" (bad "email" "NonEmpty Text") True
+  check "qualified Text is rejected" (bad "email" "Kernel.Prelude.Text") True
   check "EncryptedHashedField is not plain Text" (bad "panNumber" "Maybe (EncryptedHashedField e Text)") False
   check "EncryptedHashedWithFallbackField is not plain Text" (bad "email" "EncryptedHashedWithFallbackField e Text") False
+  check "EncryptedField is not plaintext" (bad "email" "Maybe (EncryptedField 'AsEncrypted Text)") False
+  check "a list of ids is not plaintext" (bad "email" "[Id Person]") False
+  check "a map of Text is not a plaintext scalar" (bad "email" "Map Text Text") False
   check "a field already in HEAD is kept" (grandfathered "email" "Maybe Text") False
   check "extra name rejects new Text" (withExtra "middleName" "Text") True
   check "extra name does nothing while the list is empty" (bad "middleName" "Text") False
@@ -551,8 +567,8 @@ checkEncryptExistingDropNotNull = do
       unless (got == want) $
         fail (msg <> "\n got:  " <> show got <> "\n want: " <> show want)
 
--- A find by an encryptExisting domain field hashes the plaintext and matches
--- either the hash column or the leftover plaintext column.
+-- A find by an encrypted domain field hashes the plaintext.
+-- encryptExisting matches hash or leftover. EncryptedHashedField matches hash.
 checkEncryptExistingFind :: IO ()
 checkEncryptExistingFind = do
   check
@@ -567,6 +583,18 @@ checkEncryptExistingFind = do
     "Hash|B still searches only the hash column"
     (printedBeam emailField "emailHash")
     "Se.Is Beam.emailHash $ Se.Eq emailHashBeam"
+  check
+    "strict EncryptedHashedField find searches the hash column"
+    (printed panField "panCardNumber")
+    "Se.Is Beam.panCardNumberHash $ Se.Eq panCardNumberHash"
+  check
+    "Maybe EncryptedHashedField find searches the hash column"
+    (printed maybePanField "panNumber")
+    "Se.Is Beam.panNumberHash $ Se.Eq (Kernel.Prelude.Just panNumberHash)"
+  check
+    "EncryptedHashedField Hash|B still searches only the hash column"
+    (printedBeam panField "panCardNumberHash")
+    "Se.Is Beam.panCardNumberHash $ Se.Eq panCardNumberHashBeam"
   where
     fallbackType = fallbackDomainType "Kernel.External.Encryption.WithFallback.EncryptedHashedWithFallbackField e Text"
     maybeFallbackType = fallbackDomainType "Maybe (Kernel.External.Encryption.WithFallback.EncryptedHashedWithFallbackField e Text)"
@@ -578,9 +606,11 @@ checkEncryptExistingFind = do
       case generateClause [field] False (Leaf (QueryParam name "Kernel.Prelude.Maybe Kernel.External.Encryption.DbHash" (Just (Variable (name <> "Beam") "Kernel.Prelude.Maybe Kernel.External.Encryption.DbHash")) True, Just Eq)) of
         [expr] -> pprint' (runQ (def :: TableDef) expr)
         other -> show (length other)
-    emailField = fallbackField "email" fallbackType
-    certificateField = fallbackField "certificateNumber" maybeFallbackType
-    fallbackField name haskellType =
+    emailField = encryptedField "email" fallbackType
+    certificateField = encryptedField "certificateNumber" maybeFallbackType
+    panField = encryptedField "panCardNumber" "EncryptedHashedField e Text"
+    maybePanField = encryptedField "panNumber" "Maybe (EncryptedHashedField e Text)"
+    encryptedField name haskellType =
       FieldDef
         { fieldName = name,
           haskellType = haskellType,

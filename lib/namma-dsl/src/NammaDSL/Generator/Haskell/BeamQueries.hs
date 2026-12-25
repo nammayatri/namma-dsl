@@ -17,7 +17,7 @@ import qualified Data.Text as T
 import qualified Data.Text as Text
 --import qualified Debug.Trace as DT
 import NammaDSL.Config (DefaultImports (..), GenerationType (BEAM_QUERIES))
-import NammaDSL.DSL.Parser.Storage (encryptedQueryParamType, fallbackHelper, isFallbackEncryptedType)
+import NammaDSL.DSL.Parser.Storage (encryptedQueryParamType, fallbackHelper, isEncryptedHashedYamlType, isFallbackEncryptedType)
 import NammaDSL.DSL.Syntax.Storage
 import NammaDSL.Generator.Haskell.Common (checkForPackageOverrides)
 import NammaDSL.GeneratorCore
@@ -579,7 +579,7 @@ generateBeamQuery storageRead allHaskellFields tableNameHaskell query = do
   let paramFieldNames = nub $ concatMap getNormalFields $ (params query) <> getNormalFieldsFromWhereClause (whereClause query)
   withFunctionSignature storageRead query tableNameHaskell $ do
     forceEncryptFallbackParams allHaskellFields query
-    hashFallbackSearchParams allHaskellFields query
+    hashSearchParams allHaskellFields query
     monadicToTTypeTransformerCode (Just paramFieldNames)
     let queryParams = generateQueryParams allHaskellFields (query.params)
         isUpdatedAtPresent = any (("updatedAt" ==) . fst) paramFieldNames
@@ -633,20 +633,20 @@ withFunctionSignature storageRead query tableNameHaskell stmts = do
   let _CacheFlow = mkCacheFlow storageRead.cacheFlowType
   let defaultFuncSign = maybe ([_EsqDBFlow, _MonadFlow, _CacheFlow] <> [(_HasSchemaName tableNameHaskell) | isHasSchemaNameRequired']) (pure . vT) (def.defaultQueryTypeConstraint)
       baseSign = maybe defaultFuncSign (pure . vT) (typeConstraint query)
-      funcSign = [_EncFlow | queryWritesFallback def query || querySearchesFallback def query] <> baseSign
+      funcSign = [_EncFlow | queryWritesFallback def query || querySearchesHashed def query] <> baseSign
       updateParamNames = fst <$> concatMap getFnParamNameAndType (params query)
-      fallbackSearchNames =
+      hashedSearchNames =
         fst
           <$> concatMap
             getFnParamNameAndType
             ( filter
-                (\qp -> isFallbackSearchParam def.fields qp)
+                (\qp -> isHashedSearchParam def.fields qp)
                 (getWhereClauseQueryParam (whereClause query))
             )
       qParams' =
         map
           ( \(name, tp) ->
-              if name `elem` fallbackSearchNames && name `notElem` updateParamNames
+              if name `elem` hashedSearchNames && name `notElem` updateParamNames
                 then (name, "Kernel.Prelude.Text")
                 else (name, tp)
           )
@@ -756,29 +756,33 @@ queryWritesFallback tableDef query =
            || any (\param -> param.qpName `elem` tableDef.encryptExisting) query.params
        )
 
--- | Find by an encryptExisting domain field hashes the plaintext and matches
--- either the hash column or the leftover plaintext column.
-querySearchesFallback :: TableDef -> QueryDef -> Bool
-querySearchesFallback tableDef query =
-  any (isFallbackSearchLeaf tableDef.fields) (whereLeaves query.whereClause)
+-- | Find by an encrypted domain field hashes the plaintext.
+-- EncryptedHashedField matches the hash column. encryptExisting also matches leftover.
+querySearchesHashed :: TableDef -> QueryDef -> Bool
+querySearchesHashed tableDef query =
+  any (isHashedSearchLeaf tableDef.fields) (whereLeaves query.whereClause)
 
 whereLeaves :: WhereClause -> [(QueryParam, Maybe Operator)]
 whereLeaves EmptyWhere = []
 whereLeaves (Leaf leaf) = [leaf]
 whereLeaves (Query (_, clauses)) = concatMap whereLeaves clauses
 
-isFallbackSearchLeaf :: [FieldDef] -> (QueryParam, Maybe Operator) -> Bool
-isFallbackSearchLeaf allFields (qp, op) =
-  fromMaybe Eq op == Eq && isFallbackSearchParam allFields qp
+isHashedSearchLeaf :: [FieldDef] -> (QueryParam, Maybe Operator) -> Bool
+isHashedSearchLeaf allFields (qp, op) =
+  fromMaybe Eq op == Eq && isHashedSearchParam allFields qp
 
-isFallbackSearchParam :: [FieldDef] -> QueryParam -> Bool
-isFallbackSearchParam allFields qp =
+isHashedSearchParam :: [FieldDef] -> QueryParam -> Bool
+isHashedSearchParam allFields qp =
   not qp.qpIsBeam
-    && maybe False (isFallbackEncryptedType . haskellType) (find (\field -> fieldName field == qp.qpName) allFields)
+    && maybe False (isHashedSearchType . haskellType) (find (\field -> fieldName field == qp.qpName) allFields)
 
-hashFallbackSearchParams :: [FieldDef] -> QueryDef -> Writer TH.Stmt
-hashFallbackSearchParams allFields query =
-  forM_ (nub $ map fst $ filter (isFallbackSearchLeaf allFields) (whereLeaves query.whereClause)) $ \qp -> do
+isHashedSearchType :: String -> Bool
+isHashedSearchType haskellType =
+  isFallbackEncryptedType haskellType || isEncryptedHashedYamlType haskellType
+
+hashSearchParams :: [FieldDef] -> QueryDef -> Writer TH.Stmt
+hashSearchParams allFields query =
+  forM_ (nub $ map fst $ filter (isHashedSearchLeaf allFields) (whereLeaves query.whereClause)) $ \qp -> do
     let src = case qp.qpExtParam of
           Just (Variable n _) -> n
           _ -> qp.qpName
@@ -791,6 +795,16 @@ fallbackDualSearchExp field searchName =
       [ cE "Se.Is" ~* vE ("Beam." <> field <> "Hash") ~$ operator Eq ~* (vE "Kernel.Prelude.Just" ~* vE (searchName <> "Hash")),
         cE "Se.Is" ~* vE ("Beam." <> field) ~$ operator Eq ~* (vE "Kernel.Prelude.Just" ~* vE searchName)
       ]
+
+-- | A migrated field stores hash as 'DbHash', or 'Maybe DbHash' when the domain field is 'Maybe'.
+encryptedHashSearchExp :: FieldDef -> String -> Q TH.Exp
+encryptedHashSearchExp fieldDef searchName =
+  let hashed = vE (searchName <> "Hash")
+      eqVal =
+        if isMaybeType (haskellType fieldDef)
+          then vE "Kernel.Prelude.Just" ~* hashed
+          else hashed
+   in cE "Se.Is" ~* vE ("Beam." <> fieldName fieldDef <> "Hash") ~$ operator Eq ~* eqVal
 
 forceEncryptFallbackParams :: [FieldDef] -> QueryDef -> Writer TH.Stmt
 forceEncryptFallbackParams allFields query =
@@ -903,38 +917,43 @@ generateClause allFields isFullObjInp (Leaf (qp', op)) =
       searchName = case ext of
         Just (Variable n _) -> n
         _ -> field
+      mbField = find (\f -> fieldName f == field) allFields
+      isEqSearch = not isBeam && fromMaybe Eq op == Eq
       isFallbackSearch =
-        not isBeam
-          && fromMaybe Eq op == Eq
-          && maybe False (isFallbackEncryptedType . haskellType) (find (\f -> fieldName f == field) allFields)
+        isEqSearch && maybe False (isFallbackEncryptedType . haskellType) mbField
+      isEncryptedHashSearch =
+        isEqSearch && maybe False (isEncryptedHashedYamlType . haskellType) mbField
    in if isFallbackSearch
         then [fallbackDualSearchExp field searchName]
-        else case ext of
-          Nothing -> do
-            let fieldDef = fromMaybe (error $ "Param not found in data type " <> field) $ find (\f -> fieldName f == field) allFields
-            beamFields fieldDef <&> \bfield ->
-              cE "Se.Is"
-                ~* vE ("Beam." <> bFieldName bfield)
-                ~$ operator (fromMaybe Eq op)
-                ~* (if isFullObjInp then correctSetField Nothing field tp bfield else correctEqField Nothing field tp bfield)
-          Just prm ->
-            if isBeam
-              then
-                [ cE "Se.Is"
-                    ~* vE ("Beam." <> field)
-                    ~$ operator (fromMaybe Eq op)
-                    ~* directPassParamToExpr prm
-                ]
-              else
+        else
+          if isEncryptedHashSearch
+            then [encryptedHashSearchExp (fromMaybe (error $ "Param not found in data type " <> field) mbField) searchName]
+            else case ext of
+              Nothing -> do
                 let fieldDef = fromMaybe (error $ "Param not found in data type " <> field) $ find (\f -> fieldName f == field) allFields
-                    getParamVal = case prm of
-                      Variable n _ -> n
-                      Constant n t -> if t == PString then "\"" <> n <> "\"" else n
-                 in beamFields fieldDef <&> \bfield ->
-                      cE "Se.Is"
-                        ~* vE ("Beam." <> bFieldName bfield)
+                beamFields fieldDef <&> \bfield ->
+                  cE "Se.Is"
+                    ~* vE ("Beam." <> bFieldName bfield)
+                    ~$ operator (fromMaybe Eq op)
+                    ~* (if isFullObjInp then correctSetField Nothing field tp bfield else correctEqField Nothing field tp bfield)
+              Just prm ->
+                if isBeam
+                  then
+                    [ cE "Se.Is"
+                        ~* vE ("Beam." <> field)
                         ~$ operator (fromMaybe Eq op)
-                        ~* (if isFullObjInp then correctSetField (Just getParamVal) field tp bfield else correctEqField (Just getParamVal) field tp bfield)
+                        ~* directPassParamToExpr prm
+                    ]
+                  else
+                    let fieldDef = fromMaybe (error $ "Param not found in data type " <> field) $ find (\f -> fieldName f == field) allFields
+                        getParamVal = case prm of
+                          Variable n _ -> n
+                          Constant n t -> if t == PString then "\"" <> n <> "\"" else n
+                     in beamFields fieldDef <&> \bfield ->
+                          cE "Se.Is"
+                            ~* vE ("Beam." <> bFieldName bfield)
+                            ~$ operator (fromMaybe Eq op)
+                            ~* (if isFullObjInp then correctSetField (Just getParamVal) field tp bfield else correctEqField (Just getParamVal) field tp bfield)
 generateClause allFields isFullObjInp (Query (op, clauses)) = do
   let expList = concat (generateClause allFields isFullObjInp <$> clauses) -- is it correct concat?
   if op `elem` comparisonOperator
