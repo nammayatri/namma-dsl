@@ -2,6 +2,7 @@
 
 module NammaDSL.DSL.Parser.Enum (readEnum) where
 
+import Control.Applicative ((<|>))
 import Data.Aeson (Value (..))
 import Data.Aeson.Key (toText)
 import qualified Data.Aeson.KeyMap as KM
@@ -72,10 +73,12 @@ bareApplication = go
       let text' = T.stripStart text
        in case T.uncons text' of
             Nothing -> Nothing
-            Just ('(', rest) -> go (snd (takeBalanced rest))
+            Just ('(', rest) -> go (snd (takeBalanced '(' ')' rest))
             Just (')', _) -> error "enum has a closing parenthesis without an opening one"
+            Just ('[', rest) -> go (snd (takeBalanced '[' ']' rest))
+            Just (']', _) -> error "enum has a closing bracket without an opening one"
             Just _ ->
-              let (word, afterWord) = T.break (`elem` (" ()" :: String)) text'
+              let (word, afterWord) = T.break (`elem` delimiters) text'
                   local = T.takeWhileEnd (/= '.') word
                   after = T.stripStart afterWord
                in if local `elem` wrappers
@@ -83,35 +86,38 @@ bareApplication = go
                     else go (skipGroup after)
 
     skipGroup text
-      | "(" `T.isPrefixOf` text = snd (takeBalanced (T.drop 1 text))
+      | "(" `T.isPrefixOf` text = snd (takeBalanced '(' ')' (T.drop 1 text))
+      | "[" `T.isPrefixOf` text = snd (takeBalanced '[' ']' (T.drop 1 text))
       | otherwise = text
 
     takeArg text
       | T.null text = ""
       | "(" `T.isPrefixOf` text =
-        let (group, _) = takeBalanced (T.drop 1 text)
+        let (group, _) = takeBalanced '(' ')' (T.drop 1 text)
          in " (" <> group <> ")"
+      | "[" `T.isPrefixOf` text =
+        let (group, _) = takeBalanced '[' ']' (T.drop 1 text)
+         in " [" <> group <> "]"
       | otherwise =
-        let (word, _) = T.break (`elem` (" ()" :: String)) text
+        let (word, _) = T.break (`elem` delimiters) text
          in if T.null word then "" else " " <> word
 
--- | Text inside a '(', not including either parenthesis. The Int is the depth
--- still owed, starting at 1 because the caller consumed the opening '('.
-takeBalanced :: Text -> (Text, Text)
-takeBalanced = go (1 :: Int) ""
+-- | Text inside an opening bracket, not including either bracket. The Int is
+-- the depth still owed, starting at 1 because the caller consumed the opener.
+takeBalanced :: Char -> Char -> Text -> (Text, Text)
+takeBalanced open close = go (1 :: Int) ""
   where
     go 0 acc rest = (acc, rest)
     go depth acc text = case T.uncons text of
-      Nothing -> error "enum has an opening parenthesis without a closing one"
-      Just ('(', rest) -> go (depth + 1) (T.snoc acc '(') rest
-      Just (')', rest)
-        | depth == 1 -> (acc, rest)
-        | otherwise -> go (depth - 1) (T.snoc acc ')') rest
-      Just (char, rest) -> go depth (T.snoc acc char) rest
+      Nothing -> error $ "enum has an opening " <> [open] <> " without a closing " <> [close]
+      Just (char, rest)
+        | char == open -> go (depth + 1) (T.snoc acc char) rest
+        | char == close, depth == 1 -> (acc, rest)
+        | char == close -> go (depth - 1) (T.snoc acc char) rest
+        | otherwise -> go depth (T.snoc acc char) rest
+
+delimiters :: String
+delimiters = " ()[]"
 
 wrappers :: [Text]
 wrappers = ["Maybe", "Id", "NonEmpty"]
-
-(<|>) :: Maybe a -> Maybe a -> Maybe a
-Nothing <|> right = right
-left <|> _ = left

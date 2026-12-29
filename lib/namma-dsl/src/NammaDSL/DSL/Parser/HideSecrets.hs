@@ -6,9 +6,10 @@
 -- are absent from the type stored in the transaction table. 'forceKeepSecrets'
 -- keeps a floor name in that copy. A floor name on a 'HideSecrets' type that is
 -- in neither list fails generation. A sum has no such lists. A payload declared
--- in this spec is stored as the audit type the generator built for it. A payload
--- from outside the spec keeps its own type. A name in the mapping is an
--- instance that is already written: the generator does not emit it, and an
+-- in this spec is stored as the audit type the generator built for it, when
+-- that type differs. A payload whose own copy is identity is copied as it is.
+-- A payload from outside the spec keeps its own type. A name in the mapping is
+-- an instance that is already written: the generator does not emit it, and an
 -- audit copy it does build stores the right-hand name and calls 'hideSecrets'.
 -- A @recordType: Type@ synonym is the inner type. The generator reads that
 -- type and does not build an audit type for the synonym name.
@@ -17,13 +18,12 @@ module NammaDSL.DSL.Parser.HideSecrets
     AuditDecl (..),
     CopyLift (..),
     SecretMapping,
-    auditCopyExp,
+    Wrap (..),
     auditDecl,
     auditName,
     auditPayload,
     auditedRequestRoots,
     checkHideSecrets,
-    hideSecretsCase,
     hideSecretsExtensions,
     isMapped,
     keptCopies,
@@ -33,7 +33,7 @@ module NammaDSL.DSL.Parser.HideSecrets
 where
 
 import Control.Lens ((^.))
-import Data.List (find, intercalate)
+import Data.List (find)
 import Data.Maybe (isJust, maybeToList)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -88,7 +88,7 @@ decide mapping allTypes seen typeObj
   | isTypeSynonym typeObj = AuditIdentity
   | typeNameOf typeObj `Set.member` seen = AuditIdentity
   | isEnum typeObj =
-    if sumNeedsWrapper mapping allTypes typeObj
+    if sumNeedsWrapper mapping allTypes (Set.insert (typeNameOf typeObj) seen) typeObj
       then AuditSum (auditName (typeNameOf typeObj)) (enumArms typeObj)
       else AuditIdentity
   | recordChanges mapping allTypes (Set.insert (typeNameOf typeObj) seen) typeObj =
@@ -131,22 +131,34 @@ reachable mapping types roots = go Set.empty Set.empty (map localName roots)
       | name `Set.member` reached || name `Set.member` followed || isMapped mapping name = go reached followed rest
       | Just typeObj <- findType name types,
         isTypeSynonym typeObj =
-        go reached (Set.insert name followed) (foldr (:) rest (maybeToList (typeSynonym typeObj >>= typeHead)))
+        go reached (Set.insert name followed) (maybe rest (: rest) (typeSynonym typeObj >>= typeHead))
       | Just typeObj <- findType name types =
         go (Set.insert name reached) followed (mentions typeObj ++ rest)
       | otherwise = go reached followed rest
     mentions typeObj
       | isEnum typeObj = concatMap mentioned [payload | (_, ArmHide payload) <- enumArms typeObj]
       | otherwise = concatMap (mentioned . snd) (recordFields typeObj)
-    mentioned = maybe [] (: []) . typeHead
+    mentioned = maybeToList . typeHead
 
 -- | Empty when the spec is consistent. The messages are the generation error.
 -- Only types reached from an audited request are checked. A mapped type is
--- not checked, except that a hideSecrets list on it is refused.
+-- not checked, except that a hideSecrets list on it is refused. The deprecated
+-- @derive: "'HideSecrets"@ is refused on every type.
 checkHideSecrets :: [Text] -> SecretMapping -> [Text] -> [TypeObject] -> [String]
 checkHideSecrets extra mapping roots types =
   let reached = reachable mapping types roots
-   in concatMap (typeErrors extra mapping reached) types
+   in concatMap (\typeObj -> deprecatedDeriveErrors typeObj <> typeErrors extra mapping reached typeObj) types
+
+-- | The generator decides on its own which types get a 'HideSecrets' instance.
+deprecatedDeriveErrors :: TypeObject -> [String]
+deprecatedDeriveErrors (TypeObject _ (name, (_, derivations)) _ _ _) =
+  [ "`"
+      <> T.unpack name
+      <> "`: derive \"'HideSecrets\" is deprecated. Remove it if there are no PII fields, or use hideSecrets instead."
+    | any isHideSecretsDerive derivations
+  ]
+  where
+    isHideSecretsDerive derive = maybe False ((== "HideSecrets") . localName) (T.stripPrefix "'" (T.strip derive))
 
 typeErrors :: [Text] -> SecretMapping -> Set.Set Text -> TypeObject -> [String]
 typeErrors extra mapping reached typeObj =
@@ -209,20 +221,32 @@ parseEnumArms values
         | isIdPayload (T.unwords rest) -> (constructor, ArmKeep (T.unwords rest))
       other -> error $ "An enum arm is a constructor, or a constructor and one payload type: " <> show other
 
--- | An in-spec or mapped payload is passed to 'hideSecrets', so the sum needs
--- its own audit type. A payload from outside the spec, and an 'Id', are copied.
-sumNeedsWrapper :: SecretMapping -> [TypeObject] -> TypeObject -> Bool
-sumNeedsWrapper mapping allTypes typeObj =
+-- | A mapped payload, or an in-spec payload whose own audit copy differs, is
+-- passed to 'hideSecrets', so the sum needs its own audit type. An in-spec
+-- payload that stays identity, a payload from outside the spec, and an 'Id'
+-- are copied.
+sumNeedsWrapper :: SecretMapping -> [TypeObject] -> Set.Set Text -> TypeObject -> Bool
+sumNeedsWrapper mapping allTypes seen typeObj =
   any hides (enumArms typeObj)
   where
-    hides (_, ArmHide payload) = isMapped mapping payload || isJust (findType payload allTypes)
+    hides (_, ArmHide payload) = payloadChanges payload
     hides _ = False
+    payloadChanges payload
+      | isMapped mapping payload = True
+      | Just target <- plainSynonymTarget allTypes payload = payloadChanges target
+      | Just inner <- findType payload allTypes,
+        not (isTypeSynonym inner) =
+        case decide mapping allTypes seen inner of
+          AuditIdentity -> False
+          _ -> True
+      | otherwise = False
 
 keptFieldTypes :: SecretMapping -> [TypeObject] -> Set.Set Text -> TypeObject -> [(Text, Text)]
 keptFieldTypes mapping allTypes seen typeObj = [(field, fieldType) | (field, fieldType, _) <- keptCopiesAt mapping allTypes seen typeObj]
 
--- | Kept fields of a record audit copy. A field whose type is in this spec, or
--- in the mapping, is the audit name and is passed to 'hideSecrets'.
+-- | Kept fields of a record audit copy. A mapped field, or a field whose
+-- in-spec type has its own audit copy, is the audit name and is passed to
+-- 'hideSecrets'.
 keptCopies :: SecretMapping -> [TypeObject] -> TypeObject -> [(Text, Text, CopyLift)]
 keptCopies mapping allTypes typeObj = keptCopiesAt mapping allTypes (Set.singleton (typeNameOf typeObj)) typeObj
 
@@ -235,7 +259,7 @@ keptCopiesAt mapping allTypes seen typeObj =
   ]
 
 -- | A record needs its own audit type when it drops a field or one of the
--- fields it keeps is a type in this spec or in the mapping.
+-- fields it keeps is mapped, or is an in-spec type whose own copy differs.
 recordChanges :: SecretMapping -> [TypeObject] -> Set.Set Text -> TypeObject -> Bool
 recordChanges mapping allTypes seen typeObj =
   not (null (hideOf typeObj)) || any (\(_, _, lift) -> lift /= CopyAsIs) (keptCopiesAt mapping allTypes seen typeObj)
@@ -331,8 +355,9 @@ stripWrappingParens payload
 -- | Type stored for a sum payload, and whether the value is passed to 'hideSecrets'.
 -- A mapped payload uses the right-hand name and is always passed to 'hideSecrets',
 -- including when that name is the payload's own type. A payload in this spec
--- uses the audit type the generator built, when that type differs. Anything
--- else, including 'Id', is copied unchanged.
+-- uses the audit type the generator built, when that type differs. An in-spec
+-- payload whose copy is identity, a payload from outside the spec, and an
+-- 'Id' are copied unchanged.
 auditPayload :: SecretMapping -> [TypeObject] -> ArmPayload -> (Text, Bool)
 auditPayload _ _ ArmNone = ("", False)
 auditPayload _ _ (ArmKeep payload) = (payload, False)
@@ -345,32 +370,15 @@ auditPayload mapping allTypes (ArmHide payload) =
         Just inner
           | isTypeSynonym inner -> (payload, False)
           | otherwise -> case auditDecl mapping allTypes inner of
-            AuditIdentity -> (payload, True)
+            AuditIdentity -> (payload, False)
             AuditRecord name _ -> (name, True)
             AuditSum name _ -> (name, True)
         Nothing -> (payload, False)
 
--- | Body of 'hideSecrets' for a sum. A payload with its own audit type, or a
--- mapped payload, is passed to 'hideSecrets'. A payload that keeps its type is
--- copied unchanged.
-hideSecretsCase :: SecretMapping -> [TypeObject] -> [(Text, ArmPayload)] -> String
-hideSecretsCase mapping allTypes arms =
-  "case req of {" <> intercalate "; " (map arm arms) <> "}"
-  where
-    arm (constructor, payload) =
-      let rhs = T.unpack (auditName constructor)
-          (_, callHide) = auditPayload mapping allTypes payload
-       in case payload of
-            ArmNone -> T.unpack constructor <> " -> " <> rhs
-            _ ->
-              T.unpack constructor
-                <> " inner -> "
-                <> rhs
-                <> if callHide then " (hideSecrets inner)" else " inner"
-
--- | Field type of an audit record, and how its value is copied. A mapped name,
--- or a type declared in this spec, keeps its 'Maybe' or list shape and is
--- passed to 'hideSecrets'. 'Id' is copied.
+-- | Field type of an audit record, and how its value is copied. A mapped name
+-- keeps its 'Maybe' or list shape and is passed to 'hideSecrets'. A type
+-- declared in this spec is passed to 'hideSecrets' only when its own copy
+-- differs. 'Id' is copied.
 auditField :: SecretMapping -> [TypeObject] -> Set.Set Text -> Text -> (Text, CopyLift)
 auditField mapping allTypes seen original = go [] Set.empty (T.strip original)
   where
@@ -390,44 +398,17 @@ auditField mapping allTypes seen original = go [] Set.empty (T.strip original)
               go wraps (Set.insert (localName (stripWrappingParens fieldType)) followed) (T.strip rhs)
           _ -> (original, CopyAsIs)
       | Just inner <- findType fieldType allTypes =
-        (rebuild wraps (nestedAuditType fieldType inner), CopyWrapped (map snd wraps))
+        case decide mapping allTypes seen inner of
+          AuditIdentity -> (original, CopyAsIs)
+          AuditRecord name _ -> (rebuild wraps name, CopyWrapped (map snd wraps))
+          AuditSum name _ -> (rebuild wraps name, CopyWrapped (map snd wraps))
       | otherwise = (original, CopyAsIs)
-    -- The audit type is declared in this module, so its name is not qualified
-    -- with the payload's module. A cycle keeps the name it already has.
-    nestedAuditType fieldType inner = case decide mapping allTypes seen inner of
-      AuditRecord name _ -> name
-      AuditSum name _ -> name
-      AuditIdentity -> fieldType
     rebuild [] rhs = rhs
     rebuild ((prefix, WrapMaybe) : rest) rhs = prefix <> paren (rebuild rest rhs)
     rebuild ((_, WrapList) : rest) rhs = "[" <> rebuild rest rhs <> "]"
     paren inner
       | T.any (== ' ') inner && not (T.isPrefixOf "[" inner) && not (T.isPrefixOf "(" inner) = "(" <> inner <> ")"
       | otherwise = inner
-
--- | Right-hand side of a record 'hideSecrets'. Unchanged fields stay in the
--- wildcard. A mapped field is written on its own.
-auditCopyExp :: Text -> [(Text, CopyLift)] -> String
-auditCopyExp auditType fields
-  | null fields = T.unpack auditType
-  | all ((== CopyAsIs) . snd) fields = T.unpack auditType <> " {..}"
-  | otherwise =
-    let explicit =
-          [ T.unpack field <> " = " <> render lift (T.unpack field)
-            | (field, lift) <- fields,
-              lift /= CopyAsIs
-          ]
-        wildcard = [".." | any ((== CopyAsIs) . snd) fields]
-     in T.unpack auditType <> " {" <> intercalate ", " (explicit ++ wildcard) <> "}"
-  where
-    render CopyAsIs field = field
-    render (CopyWrapped []) field = "hideSecrets " <> field
-    render (CopyWrapped [WrapMaybe]) field = "hideSecrets <$> " <> field
-    render (CopyWrapped [WrapList]) field = "map hideSecrets " <> field
-    render (CopyWrapped wraps) field = nest wraps <> " " <> field
-    nest [] = "hideSecrets"
-    nest (WrapMaybe : rest) = "fmap (" <> nest rest <> ")"
-    nest (WrapList : rest) = "map (" <> nest rest <> ")"
 
 -- | Keep the module of a qualified payload when the right-hand name has none.
 qualifyLike :: Text -> Text -> Text
@@ -438,7 +419,7 @@ qualifyLike payload rhs
      in if T.null prefix then rhs else prefix <> rhs
 
 splitMaybe :: Text -> Maybe (Text, Text)
-splitMaybe fieldType = findPrefix ["Kernel.Prelude.Maybe ", "Data.Maybe.Maybe ", "Maybe "] fieldType
+splitMaybe fieldType = findPrefix ["Kernel.Prelude.Maybe ", "Data.Maybe.Maybe ", "Maybe ", "EulerHS.Prelude.Maybe "] fieldType
   where
     findPrefix [] _ = Nothing
     findPrefix (prefix : rest) text

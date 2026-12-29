@@ -8,8 +8,9 @@
 {-# OPTIONS_GHC -Wno-unused-top-binds #-}
 {-# OPTIONS_GHC -Wwarn=x-partial #-}
 
-module NammaDSL.DSL.Parser.Storage (storageParser, getOldSqlFile, debugParser, runAnyParser, sqlCleanedLineParser, SQL_MANIPULATION, defaultEncryptedBeamTypes, defaultEncryptedFromTType, defaultEncryptedToTTypes, encryptExistingBeamError, encryptExistingTypeError, fallbackWithoutEncryptExistingError, legacyDecQueryParamError, fallbackDomainType, fallbackModule, fallbackHelper, defaultFallbackFromTType, isFallbackEncryptedType, encryptedQueryParamType) where
+module NammaDSL.DSL.Parser.Storage (storageParser, getOldSqlFile, debugParser, runAnyParser, sqlCleanedLineParser, SQL_MANIPULATION, defaultEncryptedBeamTypes, defaultEncryptedFromTType, defaultEncryptedToTTypes, encryptExistingBeamError, encryptExistingTypeError, fallbackWithoutEncryptExistingError, legacyDecQueryParamError, fallbackDomainType, fallbackModule, fallbackHelper, defaultFallbackFromTType, isFallbackEncryptedType, isEncryptedHashedYamlType, encryptedQueryParamType) where
 
+import qualified Control.Applicative as Applicative
 import Control.Lens.Combinators
 import Control.Lens.Operators
 import Control.Monad (forM, unless, when)
@@ -469,12 +470,12 @@ parseCachedQueries = do
       "One" -> COne
       _ -> error "Invalid ReturnType"
 
--- | A find by an encryptExisting domain field takes the plaintext search
--- value. The leftover column and the hash column are matched in generated SQL.
+-- | A find by an encrypted domain field takes the plaintext search value.
+-- EncryptedHashedField matches the hash column. encryptExisting also matches leftover.
 makeWhereQueryParam :: [FieldDef] -> [BeamField] -> Value -> QueryParam
 makeWhereQueryParam fds bfs val =
   let qp = makeQueryParam fds bfs val
-   in case find (\field -> fieldName field == qp.qpName && isFallbackEncryptedType (haskellType field)) fds of
+   in case find (\field -> fieldName field == qp.qpName && isSplitEncryptedYamlType (haskellType field)) fds of
         Just _
           | not qp.qpIsBeam ->
             qp
@@ -1413,15 +1414,13 @@ unwrapMaybeType haskellType =
         fromMaybe
           trimmed
           ( L.stripPrefix "Kernel.Prelude.Maybe " trimmed
-              `firstJust` L.stripPrefix "Data.Maybe.Maybe " trimmed
-              `firstJust` L.stripPrefix "Maybe " trimmed
+              Applicative.<|> L.stripPrefix "Data.Maybe.Maybe " trimmed
+              Applicative.<|> L.stripPrefix "EulerHS.Prelude.Maybe " trimmed
+              Applicative.<|> L.stripPrefix "Maybe " trimmed
           )
    in if strippedMaybe == trimmed
         then dropParens trimmed
         else unwrapMaybeType (dropParens strippedMaybe)
-  where
-    firstJust (Just x) _ = Just x
-    firstJust Nothing y = y
 
 dropParens :: String -> String
 dropParens haskellType =
@@ -1534,7 +1533,7 @@ defaultEncryptedFromTType haskellType fieldName =
   let encrypted = fieldName <> "Encrypted"
       hashed = fieldName <> "Hash"
    in if isMaybeType haskellType
-        then "EncryptedHashed <$> (Encrypted <$> " <> encrypted <> ") <*> " <> hashed <> "|E"
+        then "(EncryptedHashed . Encrypted <$> " <> encrypted <> ") <*> " <> hashed <> "|E"
         else "EncryptedHashed (Encrypted " <> encrypted <> ") " <> hashed <> "|E"
 
 makeBeamFields :: String -> String -> StorageParserM [BeamField]

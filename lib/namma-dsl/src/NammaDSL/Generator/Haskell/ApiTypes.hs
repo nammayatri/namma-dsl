@@ -1,11 +1,11 @@
-module NammaDSL.Generator.Haskell.ApiTypes (generateApiTypes, apiTypesUnits, previewHaskellTypes, previewHaskellTypesWith, ApiTypesCode (..)) where
+module NammaDSL.Generator.Haskell.ApiTypes (generateApiTypes, apiTypesUnits, generateHaskellTypes, ApiTypesCode (..)) where
 
 import Control.Lens ((^.))
 import Control.Monad (when)
 import Control.Monad.Extra (whenJust)
 import Control.Monad.Reader (ask)
+import Control.Monad.Writer (tell)
 import Data.Bool (bool)
-import Data.Default (def)
 import Data.Foldable
 import Data.Functor ((<&>))
 import Data.List (isInfixOf, nub)
@@ -15,7 +15,7 @@ import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import NammaDSL.Config (ApiKind (..), DefaultImports (..), GenerationType (API_TYPES))
-import NammaDSL.DSL.Parser.HideSecrets (ArmPayload (..), AuditDecl (..), CopyLift, SecretMapping, auditCopyExp, auditDecl, auditName, auditPayload, auditedRequestRoots, hideSecretsCase, hideSecretsExtensions, keptCopies, reachable)
+import NammaDSL.DSL.Parser.HideSecrets (ArmPayload (..), AuditDecl (..), CopyLift (..), SecretMapping, Wrap (..), auditDecl, auditName, auditPayload, auditedRequestRoots, hideSecretsExtensions, keptCopies, reachable)
 import NammaDSL.DSL.Syntax.API
 import NammaDSL.DSL.Syntax.Common
 import NammaDSL.Generator.Haskell.Common as Common
@@ -228,9 +228,6 @@ auditRoots apiRead input
   | apiReadKind apiRead == DASHBOARD = auditedRequestRoots (input ^. apis)
   | otherwise = []
 
-typeObjectName :: TypeObject -> Text
-typeObjectName (TypeObject _ (name, _) _ _ _) = name
-
 getDerivingStrategy :: Text -> TH.DerivStrategy
 getDerivingStrategy derive = do
   let stockDerives = ["Eq", "Ord", "Show", "Read", "Enum", "Bounded", "Ix"]
@@ -244,13 +241,6 @@ isHttpInstanceDerived (TypeObject _ (_, (_, derive)) _ _ _) = "HttpInstance" `el
 
 isHttpInstanceImportRequired :: [TypeObject] -> Bool
 isHttpInstanceImportRequired = any isHttpInstanceDerived
-
-previewHaskellTypes :: [TypeObject] -> String
-previewHaskellTypes typeObjects = previewHaskellTypesWith [] (map typeObjectName typeObjects) typeObjects
-
-previewHaskellTypesWith :: SecretMapping -> [Text] -> [TypeObject] -> String
-previewHaskellTypesWith mapping roots typeObjects =
-  fromMaybe "" $ interpreter (def :: Apis) (generateHaskellTypes mapping (reachable mapping typeObjects roots) typeObjects)
 
 generateHaskellTypes :: SecretMapping -> Set.Set Text -> [TypeObject] -> Writer CodeUnit
 generateHaskellTypes mapping reached typeObjects = traverse_ (processType typeObjects) typeObjects
@@ -329,14 +319,15 @@ generateHaskellTypes mapping reached typeObjects = traverse_ (processType typeOb
             sumInstance typeName auditType arms
       where
         auditData :: Text -> [TH.Con] -> Writer CodeUnit
-        auditData auditType constructors = do
-          let cons =
-                if null constructors
-                  then [TH.NormalC (mkNameT auditType) []]
-                  else constructors
-          TH.decW . pure $
-            TH.DataD [] (mkNameT auditType) [] Nothing cons $
-              catMaybes [mkDerivClause TH.StockStrategy ["Generic"], mkDerivClause TH.AnyclassStrategy ["ToJSON"]]
+        auditData auditType constructors =
+          TH.dataOrNewtypeDW (mkNameT auditType) [] (tell cons) $ do
+            TH.derivClauseW (Just TH.StockStrategy) [TH.ConT $ TH.mkName "Generic"]
+            TH.derivClauseW (Just TH.AnyclassStrategy) [TH.ConT $ TH.mkName "ToJSON"]
+          where
+            cons =
+              if null constructors
+                then [TH.NormalC (mkNameT auditType) []]
+                else constructors
 
         auditConstructor :: (Text, ArmPayload) -> TH.Con
         auditConstructor (constructor, ArmNone) =
@@ -361,11 +352,7 @@ generateHaskellTypes mapping reached typeObjects = traverse_ (processType typeOb
                 (cT (T.unpack auditType))
             TH.funDW "hideSecrets" $
               TH.clauseW [if null copies then TH.wildP else TH.wildRecordsP (T.unpack name)] $
-                TH.normalB
-                  ( if null copies
-                      then TH.cE (T.unpack auditType)
-                      else vE (auditCopyExp auditType [(field, lift) | (field, _, lift) <- copies])
-                  )
+                TH.normalB (auditCopyExp auditType [(field, lift) | (field, _, lift) <- copies])
 
         sumInstance :: Text -> Text -> [(Text, ArmPayload)] -> Writer CodeUnit
         sumInstance name auditType arms =
@@ -377,7 +364,50 @@ generateHaskellTypes mapping reached typeObjects = traverse_ (processType typeOb
                 (cT (T.unpack auditType))
             TH.funDW "hideSecrets" $
               TH.clauseW [TH.vP "req"] $
-                TH.normalB (TH.rawE (hideSecretsCase mapping allTypes arms))
+                TH.normalB (hideSecretsCase mapping allTypes arms)
+
+-- | Right-hand side of a record 'hideSecrets'. Every kept field is written;
+-- 'recWildCardsEW' drops a field whose expression is the field itself.
+auditCopyExp :: Text -> [(Text, CopyLift)] -> TH.Q Apis TH.Exp
+auditCopyExp auditType fields
+  | null fields = cE (T.unpack auditType)
+  | otherwise =
+    TH.recWildCardsEW (mkNameT auditType) $
+      for_ fields $ \(field, lift) ->
+        TH.fieldExpW (mkNameT field) (copyLiftE lift field)
+
+-- | Body of 'hideSecrets' for a sum. A payload with its own audit type, or a
+-- mapped payload, is passed to 'hideSecrets'. A payload that keeps its type is
+-- copied unchanged.
+hideSecretsCase :: SecretMapping -> [TypeObject] -> [(Text, ArmPayload)] -> TH.Q Apis TH.Exp
+hideSecretsCase mapping allTypes arms = do
+  matches <- traverse arm arms
+  pure $ TH.CaseE (TH.VarE "req") matches
+  where
+    arm (constructor, payload) =
+      case payload of
+        ArmNone ->
+          TH.matchWOD (cP (T.unpack constructor) []) (TH.normalB (cE rhs))
+        _ ->
+          TH.matchWOD (cP (T.unpack constructor) [vP "inner"]) $
+            TH.normalB $
+              if callHide
+                then cE rhs ~* parenE (vE "hideSecrets" ~* vE "inner")
+                else cE rhs ~* vE "inner"
+      where
+        rhs = T.unpack (auditName constructor)
+        (_, callHide) = auditPayload mapping allTypes payload
+
+copyLiftE :: CopyLift -> Text -> TH.Q Apis TH.Exp
+copyLiftE CopyAsIs field = vE (T.unpack field)
+copyLiftE (CopyWrapped []) field = vE "hideSecrets" ~* vE (T.unpack field)
+copyLiftE (CopyWrapped [WrapMaybe]) field = vE "hideSecrets" ~<$> vE (T.unpack field)
+copyLiftE (CopyWrapped [WrapList]) field = vE "map" ~* vE "hideSecrets" ~* vE (T.unpack field)
+copyLiftE (CopyWrapped wraps) field = nest wraps ~* vE (T.unpack field)
+  where
+    nest [] = vE "hideSecrets"
+    nest (WrapMaybe : rest) = vE "fmap" ~* parenE (nest rest)
+    nest (WrapList : rest) = vE "map" ~* parenE (nest rest)
 
 -- used in dashboard common apis
 generateServantApiType :: ApiRead -> ApiTT -> Writer CodeUnit

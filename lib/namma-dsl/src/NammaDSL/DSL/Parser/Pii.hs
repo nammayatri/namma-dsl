@@ -1,14 +1,13 @@
 {-# LANGUAGE OverloadedStrings #-}
 
--- | Floor for storage fields that must not be introduced as plain Text.
+-- | Floor for storage fields that must not be introduced as plaintext.
 --
 -- 'isPiiFieldName' is the floor. '_extraPiiFieldNames' in the dhall config
 -- only adds names; it cannot drop one. A name matches when its camelCase
 -- tokens are a suffix of the field: 'panNumber' matches, 'panImageId' and
 -- 'mobileCountryCode' do not, and 'customerMobileNumber' matches 'mobileNumber'.
 module NammaDSL.DSL.Parser.Pii
-  ( isPiiFieldName,
-    isPiiFieldNameWith,
+  ( isPiiFieldNameWith,
     plaintextPiiFields,
     checkPlaintextPii,
     expandNotEncryptedField,
@@ -103,10 +102,6 @@ piiFieldNames =
     "voterIdNumber"
   ]
 
--- | True when 'name' ends with one of 'piiFieldNames', split on camelCase.
-isPiiFieldName :: T.Text -> Bool
-isPiiFieldName = isPiiFieldNameWith []
-
 -- | 'NotEncryptedField' is a YAML mark, not a Haskell type. It becomes 'Text'
 -- before the type is qualified. 'EncryptedHashedField' is left as written.
 -- The Bool is True when a mark was replaced.
@@ -139,16 +134,17 @@ tokenize t
 isTypeDelim :: Char -> Bool
 isTypeDelim c = c `elem` ("()[]', " :: String)
 
--- | Floor, plus extra names. An extra name uses the same suffix rule.
--- Passing an empty list is the floor alone.
+-- | True when 'name' ends with one of 'piiFieldNames' plus extra names from dhall,
+-- split on camelCase. Used suffix rule.
 isPiiFieldNameWith :: [T.Text] -> T.Text -> Bool
 isPiiFieldNameWith extra name =
   let tokens = camelTokens name
    in any (\entry -> tokenSuffix (camelTokens entry) tokens) (piiFieldNames <> extra)
 
--- | Fields whose name is PII and whose type is plain @Text@ or @Maybe Text@.
+-- | Fields whose name is PII and whose type is plaintext: 'Text', 'String',
+-- 'ByteString', a list of those, or 'Maybe' / 'NonEmpty' around them.
 -- 'grandfathered' is the @(table, field)@ pairs already present in HEAD.
--- 'EncryptedHashedField' and 'DbHash' are not plain text.
+-- Encrypted types and 'DbHash' are not plaintext.
 plaintextPiiFields :: [T.Text] -> Set.Set (T.Text, T.Text) -> [(T.Text, T.Text, T.Text)] -> [(T.Text, T.Text, T.Text)]
 plaintextPiiFields extra grandfathered =
   filter
@@ -159,7 +155,7 @@ plaintextPiiFields extra grandfathered =
     )
 
 -- | On a new or changed storage spec, fail when a field that was not in HEAD
--- is plain text under a PII name. 'extra' is '_extraPiiFieldNames' from dhall.
+-- is plaintext under a PII name. 'extra' is '_extraPiiFieldNames' from dhall.
 checkPlaintextPii :: FileState -> [String] -> FilePath -> IO ()
 checkPlaintextPii fileState extra filepath
   | fileState `notElem` [NEW, CHANGED] = pure ()
@@ -198,7 +194,7 @@ fieldKeysAtHead filepath = do
 renderPiiError :: FilePath -> [(T.Text, T.Text, T.Text)] -> String
 renderPiiError filepath bad =
   unlines $
-    (filepath <> ": a new field with a PII name is plain Text.") :
+    (filepath <> ": a new field with a PII name is plaintext.") :
     "Use EncryptedHashedField e Text, or Maybe (EncryptedHashedField e Text)." :
       ["  " <> T.unpack table <> "." <> T.unpack field <> " : " <> T.unpack typ | (table, field, typ) <- bad]
 
@@ -237,16 +233,32 @@ tokenSuffix needle haystack =
     && length needle <= length haystack
     && drop (length haystack - length needle) haystack == needle
 
+-- | True when the YAML type is a plaintext string, including a list of them.
+-- Encrypted wrappers keep 'Text' as an argument and are not plaintext.
 isBareTextType :: T.Text -> Bool
 isBareTextType raw =
   let typ = T.strip (fst (T.breakOn "|" raw))
       leaves = map leaf (T.words (T.map space typ))
       space c
-        | c `elem` ("()'" :: String) = ' '
+        | c `elem` ("()[]'\"" :: String) = ' '
         | otherwise = c
       leaf word = T.toLower (T.takeWhileEnd (/= '.') word)
-   in not ("[" `T.isInfixOf` typ)
-        && "encryptedhashedfield" `notElem` leaves
-        && "notencryptedfield" `notElem` leaves
-        && "dbhash" `notElem` leaves
-        && (leaves == ["text"] || leaves == ["maybe", "text"])
+      unmarked = all (`notElem` encryptedOrMarked) leaves
+   in unmarked && dropWrappers leaves `elem` map (: []) plaintextLeaves
+
+plaintextLeaves :: [T.Text]
+plaintextLeaves = ["text", "string", "bytestring", "shortbytestring"]
+
+encryptedOrMarked :: [T.Text]
+encryptedOrMarked =
+  [ "encryptedhashedfield",
+    "encryptedhashedwithfallbackfield",
+    "encryptedfield",
+    "notencryptedfield",
+    "dbhash"
+  ]
+
+dropWrappers :: [T.Text] -> [T.Text]
+dropWrappers (w : rest)
+  | w `elem` ["maybe", "nonempty"] = dropWrappers rest
+dropWrappers leaves = leaves
