@@ -16,6 +16,8 @@ import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
 import NammaDSL.Config
 import NammaDSL.DSL.Parser.API
+import NammaDSL.DSL.Parser.HideSecrets (auditedRequestRoots, checkHideSecrets)
+import NammaDSL.DSL.Parser.Pii (checkPlaintextPii)
 import NammaDSL.DSL.Parser.Storage
 import NammaDSL.DSL.Syntax.API
 import NammaDSL.DSL.Syntax.Common as ReExport
@@ -31,12 +33,13 @@ import System.Process (readProcess)
 import Prelude
 
 version :: String
-version = "1.0.89"
+version = "1.0.90"
 
 runStorageGenerator :: FilePath -> FilePath -> IO ()
 runStorageGenerator configPath yamlPath = do
   config <- fetchDhallConfig configPath
   fileStatus <- getFileState yamlPath
+  checkPlaintextPii fileStatus (_extraPiiFieldNames (config ^. storageConfig)) yamlPath
   let modulePrefix tp = haskellModuleNameFromFilePath (config ^. output . tp)
       cpRawPath = config ^. output . NammaDSL.Config.configPilot
       cpDomain = if isInfixOf "rider" (map toLower cpRawPath) then "RIDER_CONFIG" else "DRIVER_CONFIG"
@@ -101,6 +104,19 @@ runApiGenerator configPath yamlPath = do
     fileState <- getFileState yamlPath
     when (fileState `elem` [NEW, CHANGED]) $ checkTextFieldsDeclared yamlPath
   (apiDef, apiDefApiTypes) <- apiParser' apiRead yamlPath
+  let hideSecretsRoots =
+        if apiReadKind apiRead == DASHBOARD
+          then auditedRequestRoots (apiDefApiTypes ^. apis)
+          else []
+      hideSecretsErrors =
+        checkHideSecrets
+          (T.pack <$> config ^. storageConfig . extraPiiFieldNames)
+          (apiDefApiTypes ^. apiTypes . hideSecretsMapping)
+          hideSecretsRoots
+          (apiDefApiTypes ^. apiTypes . NammaDSL.DSL.Syntax.API.types)
+  unless (null hideSecretsErrors) $
+    error $
+      yamlPath <> ":\n" <> unlines hideSecretsErrors
   let when' = \(t, f) -> when (elem t (config ^. generate)) $ f config apiRead (if t == API_TYPES then apiDefApiTypes else apiDef)
   mapM_
     when'

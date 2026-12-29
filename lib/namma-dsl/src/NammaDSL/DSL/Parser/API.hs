@@ -31,6 +31,7 @@ import qualified Data.Vector as V
 import qualified Data.Yaml as Yaml
 import NammaDSL.AccessorTH
 import NammaDSL.Config (ApiKind (..), ApiMigration (..))
+import NammaDSL.DSL.Parser.Enum (readEnum)
 import NammaDSL.DSL.Syntax.API
 import NammaDSL.DSL.Syntax.Common
 import NammaDSL.Utils (valueToString)
@@ -84,11 +85,13 @@ parseTypes' generatorType = do
   defaultImportModule <- getDefaultImportModule generatorType
   defaultTypeImportMap <- asks apiDefaultTypeImportMapper
   let parsedTypeObjects = typesToTypeObject (obj ^? ix acc_types . _Value)
-      parsedTypesDataNames' = map (\(TypeObject _ (nm, _) _) -> T.unpack nm) parsedTypeObjects
+      parsedTypesDataNames' = map (\(TypeObject _ (nm, _) _ _ _) -> T.unpack nm) parsedTypeObjects
       parsedTypeData = makeQualifiedTypesInTypes defaultTypeImportMap moduleName (T.pack <$> defaultImportModule) parsedTypeObjects obj
+      mapping = readHideSecretsMapping (obj ^? ix acc_hideSecretsMapping . _Value)
   modify $ \s ->
     s
       & apisRes . apiTypes . types .~ parsedTypeData
+      & apisRes . apiTypes . hideSecretsMapping .~ mapping
       & extraParseInfo . parsedTypesDataNames .~ parsedTypesDataNames'
 
 parseAllApis' :: ApiParserM ()
@@ -266,10 +269,10 @@ extractComplexTypeImports' = do
   modify $ \s -> s & apisRes . apiTypes . typeImports .~ complexTypeImports
   where
     isEnumType :: TypeObject -> Bool
-    isEnumType (TypeObject _ (_, (arrOfFields, _)) _) = any (\(k, _) -> k == "enum") arrOfFields
+    isEnumType (TypeObject _ (_, (arrOfFields, _)) _ _ _) = any (\(k, _) -> k == "enum") arrOfFields
 
     figureOutImports' :: TypeObject -> [Text]
-    figureOutImports' tobj@(TypeObject _ (_, (tps, _)) _) =
+    figureOutImports' tobj@(TypeObject _ (_, (tps, _)) _ _ _) =
       let isEnum = isEnumType tobj
        in concatMap
             ( ( \potentialImport ->
@@ -323,7 +326,7 @@ makeApiTTPartsQualified' generatorType = do
 makeQualifiedTypesInTypes :: [(String, String)] -> Text -> Maybe Text -> [TypeObject] -> Object -> [TypeObject]
 makeQualifiedTypesInTypes defaultTypeImportMap moduleName defaultTypeImportModule input obj =
   map
-    ( \(TypeObject rt (x, (y, z)) overrideDerives) ->
+    ( \(TypeObject rt (x, (y, z)) overrideDerives hide keep) ->
         TypeObject
           rt
           ( x,
@@ -340,10 +343,12 @@ makeQualifiedTypesInTypes defaultTypeImportMap moduleName defaultTypeImportModul
             )
           )
           overrideDerives
+          hide
+          keep
     )
     input
   where
-    dataNames = map (\(TypeObject _ (nm, _) _) -> T.unpack nm) input
+    dataNames = map (\(TypeObject _ (nm, _) _ _ _) -> T.unpack nm) input
     mkEnumTypeQualified :: [String] -> Maybe Text -> Text -> Text
     mkEnumTypeQualified excluded defaultTypeImportModule enumTp =
       let individualEnums = T.strip <$> T.splitOn "," enumTp
@@ -353,10 +358,10 @@ extractComplexTypeImports :: Apis -> [Text]
 extractComplexTypeImports api = figureOutImports (concatMap figureOutImports' (api ^. apiTypes . types))
   where
     isEnumType :: TypeObject -> Bool
-    isEnumType (TypeObject _ (_, (arrOfFields, _)) _) = any (\(k, _) -> k == "enum") arrOfFields
+    isEnumType (TypeObject _ (_, (arrOfFields, _)) _ _ _) = any (\(k, _) -> k == "enum") arrOfFields
 
     figureOutImports' :: TypeObject -> [Text]
-    figureOutImports' tobj@(TypeObject _ (_, (tps, _)) _) =
+    figureOutImports' tobj@(TypeObject _ (_, (tps, _)) _ _ _) =
       let isEnum = isEnumType tobj
        in concatMap
             ( ( \potentialImport ->
@@ -480,10 +485,52 @@ typesToTypeObject (Just (Object obj)) =
 
     processType1 :: (Key, Value) -> TypeObject
     processType1 (typeName, typeDef) = do
-      let fieldsList = mkListFromSingleton typeDef
+      let rawFields = mkRawListFromSingleton typeDef
+          hide = nameList "hideSecrets" rawFields
+          keep = nameList "forceKeepSecrets" rawFields
+          fieldsList =
+            [ (key, fieldText key value)
+              | (key, value) <- rawFields,
+                key `notElem` ["hideSecrets", "forceKeepSecrets"]
+            ]
+          fieldText key value
+            | key == "enum" = readEnum value
+            | otherwise = extractString value
       let (fields, derivations, overrideDerives) = splitTypeAndDerivation fieldsList
-      TypeObject (extractRecordType fieldsList) (toText typeName, (fields, derivations)) overrideDerives
+      TypeObject (extractRecordType fieldsList) (toText typeName, (fields, derivations)) overrideDerives hide keep
+
+    nameList :: Text -> [(Text, Value)] -> [Text]
+    nameList key rawFields = case lookup key rawFields of
+      Nothing -> []
+      Just value -> parseNameList key value
+
+    parseNameList :: Text -> Value -> [Text]
+    parseNameList key (Array arr) = map one (V.toList arr)
+      where
+        one (String text) = T.strip text
+        one value = error $ T.unpack key <> " must be a list of field names, got " <> show value
+    parseNameList _key (String text) = filter (not . T.null) $ map T.strip (T.split (== ',') text)
+    parseNameList key value = error $ T.unpack key <> " must be a list of field names, got " <> show value
 typesToTypeObject _ = error "Expecting Object in Types"
+
+-- | Module-level pointer at instances that are already written. Absent is an
+-- empty mapping. Each entry is one name and its audit type.
+readHideSecretsMapping :: Maybe Value -> [(Text, Text)]
+readHideSecretsMapping Nothing = []
+readHideSecretsMapping (Just (Array arr)) =
+  let pairs = map oneEntry (V.toList arr)
+      repeated = [name | name <- map fst pairs, length (filter ((== name) . fst) pairs) > 1]
+   in case repeated of
+        (name : _) -> error $ "hideSecretsMapping repeats `" <> T.unpack name <> "`."
+        [] -> pairs
+  where
+    oneEntry (Object obj) = case KM.toList obj of
+      [(key, String auditType)]
+        | not (T.null (T.strip auditType)) -> (toText key, T.strip auditType)
+      _ -> error "A hideSecretsMapping entry is one name and its audit type."
+    oneEntry value = error $ "A hideSecretsMapping entry is one name and its audit type, got " <> show value
+readHideSecretsMapping (Just value) =
+  error $ "hideSecretsMapping must be a list of single-entry objects, got " <> show value
 
 -- | Type of translatable text. 'checkTextFieldsDeclared' runs only where the config imports it.
 translatedTextType :: String
@@ -546,7 +593,13 @@ bodyTypes yml = (reached ownName (bodyWords acc_request ++ bodyWords acc_multipa
     typeDefs = maybe [] (map (first toText) . KM.toList) (yml ^? ix acc_types . _Object)
     typeNames = map fst typeDefs
     -- Type names appear in field types and in enum constructors ("Bus BusRideInfo | Car CarRideInfo").
-    typeWords tp = concat [fieldTypeParts word | (owner, typeDef) <- typeDefs, owner == tp, (_, value) <- mkRawListFromSingleton typeDef, word <- value ^.. _String <> value ^.. _Array . traverse . _String]
+    -- A list arm is a string, or a one-field object whose key is the constructor and whose value is the payload.
+    typeWords tp = concat [fieldTypeParts word | (owner, typeDef) <- typeDefs, owner == tp, (_, value) <- mkRawListFromSingleton typeDef, word <- valueTexts value]
+    valueTexts value =
+      value ^.. _String
+        <> value ^.. _Array . traverse . _String
+        <> [toText key | Object obj <- value ^.. _Array . traverse, (key, _) <- KM.toList obj]
+        <> [text | Object obj <- value ^.. _Array . traverse, (_, String text) <- KM.toList obj]
     moduleName = fromMaybe "" (yml ^? ix acc_module . _String)
     apis = [api | Object method <- yml ^.. ix acc_apis . _Array . traverse, Object api <- KM.elems method]
     helperApis = [api | obj <- apis, Object method <- obj ^.. ix acc_helperApi . _Array . traverse, Object api <- KM.elems method]

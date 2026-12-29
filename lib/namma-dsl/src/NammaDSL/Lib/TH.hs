@@ -5,12 +5,13 @@ module NammaDSL.Lib.TH (module NammaDSL.Lib.TH, module Reexport) where
 import Control.Applicative
 import Control.Monad.Writer hiding (Writer)
 import Data.Data (Typeable, typeRep)
+import Data.List (intercalate)
 import Data.List.NonEmpty (NonEmpty)
 import Data.Proxy
 import Data.String
 import qualified Data.Text as T
 import Language.Haskell.Meta.Parse (parseExp)
-import Language.Haskell.TH as Reexport hiding (Code, Q, appTypeE, compE, forallT, listE, listT, normalB, parensT, runQ, sigE, tupE, tupP, tupleT, tySynEqn, uInfixE, uInfixP, uInfixT, wildP)
+import Language.Haskell.TH as Reexport hiding (Code, Q, appTypeE, compE, forallT, listE, listT, normalB, parensT, pprint, runQ, sigE, tupE, tupP, tupleT, tySynEqn, uInfixE, uInfixP, uInfixT, wildP)
 import qualified Language.Haskell.TH as TH
 import Language.Haskell.TH.Datatype.TyVarBndr (changeTVFlags)
 import NammaDSL.Lib.Types
@@ -75,6 +76,14 @@ intE = pure . TH.LitE . TH.IntegerL
 rawE :: String -> Q r TH.Exp
 rawE st = pure $ either (const (error ("Failed while making Exp of " <> st))) id (parseExp st)
 
+-- | Print a TH fragment as Haskell source. The string is meant for
+-- construct raw expressions from TH fragments
+pprintE :: TH.Exp -> String
+pprintE = TH.pprint
+
+pprintName :: TH.Name -> String
+pprintName = TH.pprint
+
 (-->) :: Q r TH.Type -> Q r TH.Type -> Q r TH.Type
 a --> b = uInfixT a (TH.mkName "->") b
 
@@ -83,7 +92,7 @@ infixr 1 -->
 (~*) :: Q r TH.Exp -> Q r TH.Exp -> Q r TH.Exp
 (~*) = liftA2 TH.AppE
 
---priority should be higher then for other operators
+-- priority should be higher then for other operators
 infixl 9 ~*
 
 appTypeE :: Q r TH.Exp -> Q r TH.Type -> Q r TH.Exp
@@ -247,6 +256,25 @@ recConEW name tupleW = do
   tuples <- execWriterT tupleW
   pure $ TH.RecConE name tuples
 
+-- | Record construction with @RecordWildCards@. Pass every field, the same
+-- way as 'recConEW'. A field is omitted automatically when 'pprintName' of
+-- the field equals 'pprintE' of the expression; omitted fields come from
+-- @..@. If no field is omitted, the record is the same as 'recConEW' builds.
+-- The printed record is stored as a variable name, the same hack as
+-- 'wildRecordsE'.
+recWildCardsEW :: TH.Name -> Writer r (TH.Name, TH.Exp) -> Q r TH.Exp
+recWildCardsEW name fieldsW = do
+  fields <- execWriterT fieldsW
+  let kept = filter (not . isExactCopy) fields
+  if length kept == length fields
+    then pure $ TH.RecConE name fields
+    else pure $ TH.VarE $ TH.mkName $ pprintName name <> " {" <> printedFields kept <> "}"
+  where
+    isExactCopy (field, expr) = pprintName field == pprintE expr
+    printedFields [] = ".."
+    printedFields fields' =
+      intercalate ", " [pprintName field <> " = " <> pprintE expr | (field, expr) <- fields'] <> ", .."
+
 fieldExpW :: TH.Name -> Q r TH.Exp -> Writer r (TH.Name, TH.Exp)
 fieldExpW name eQ = do
   e <- lift eQ
@@ -321,8 +349,8 @@ dataInstDW tQ conW deriveW = do
   tell [TH.DataInstD [] Nothing t Nothing cons derives]
 
 -- sometimes we can use Haskell code in spec, so we need to convert it to TH
---  pprint . readExp . read === id
-class Typeable a => ReadExp a where
+--  TH.pprint . readExp . read === id
+class (Typeable a) => ReadExp a where
   readExp :: a -> TH.Exp
 
 -- overlapping list instance
@@ -332,7 +360,7 @@ instance {-# OVERLAPPING #-} ReadExp String where
 instance (ReadExp a, ReadExp b) => ReadExp (a, b) where
   readExp (a, b) = TH.TupE [Just $ readExp a, Just $ readExp b]
 
-instance ReadExp a => ReadExp [a] where
+instance (ReadExp a) => ReadExp [a] where
   readExp as = TH.ListE (readExp <$> as)
 
 readEitherExp :: forall a. (Read a, ReadExp a) => Proxy a -> String -> Either String TH.Exp
@@ -375,6 +403,12 @@ letStmt vName rhsExpQ = do
   let valP = TH.VarP vName
   rhsExp <- lift rhsExpQ
   tell [TH.LetS [TH.ValD valP (TH.NormalB rhsExp) []]]
+
+letTupStmt :: [String] -> Q r TH.Exp -> Writer r TH.Stmt
+letTupStmt names rhsExpQ = do
+  pat <- lift $ tupP (vP <$> names)
+  rhsExp <- lift rhsExpQ
+  tell [TH.LetS [TH.ValD pat (TH.NormalB rhsExp) []]]
 
 compE :: Writer r TH.Stmt -> Q r TH.Exp
 compE stmtW = do

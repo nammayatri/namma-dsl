@@ -10,6 +10,7 @@ import Text.RawString.QQ
 $( makeAccKeysTH
      [r|
     fields
+    encryptExisting
     excludedFields
     excludedDefaultQueries
     tableName
@@ -27,6 +28,7 @@ $( makeAccKeysTH
     beamInstance
     domainInstance
     types
+    hideSecretsMapping
     recordType
     imports
     constraints
