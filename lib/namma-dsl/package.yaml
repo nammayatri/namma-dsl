@@ -6,6 +6,9 @@ author: "nammayatri"
 maintainer: "nammayatri"
 copyright: "2024 Juspay Technologies Private Limited"
 
+extra-source-files:
+  - tests/*.yaml
+
 flags:
   Local:
     description: Enable this flag for faster compile times

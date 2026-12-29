@@ -1,0 +1,26 @@
+imports: {}
+
+Association:
+  tableName: association
+  fields:
+    id: Text
+    driverId: Text
+    status: Text
+    associatedTill: Maybe UTCTime
+  constraints:
+    id: PrimaryKey
+    driverId: SecondaryKey
+  queries:
+    existsByDriverIdAndStatus:
+      kvFunction: atLeastOneExist
+      where:
+        and:
+          - driverId
+          - in: [status]
+    existsActiveByDriverId:
+      kvFunction: atLeastOneExist
+      where:
+        and:
+          - driverId
+          - gt:
+              - associatedTill: (Just _now)|CIM

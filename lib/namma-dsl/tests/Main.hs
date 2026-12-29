@@ -5,12 +5,16 @@ module Main where
 import Control.Monad (unless)
 import Data.List (isInfixOf, isPrefixOf)
 import Data.Maybe (fromMaybe)
+import Data.Default (def)
 import qualified Data.Set as Set
 import qualified Data.Text as T
-import NammaDSL.Config (ApiKind (..))
+import NammaDSL.Config (ApiKind (..), DefaultImports (..), GenerationType (BEAM_QUERIES))
 import NammaDSL.DSL.Parser.API (apiParser')
+import NammaDSL.DSL.Parser.Storage (storageParser)
 import NammaDSL.DSL.Syntax.API (ApiRead (..))
+import NammaDSL.DSL.Syntax.Storage (StorageRead (..))
 import NammaDSL.Generator.Haskell.ApiTypes (apiTypesUnits)
+import NammaDSL.Generator.Haskell.BeamQueries (BeamQueryCode (..), DefaultQueryCode (..), generateBeamQueries)
 import NammaDSL.Generator.Haskell.Common (ApiSignatureUnit (..), ApiUnit (..), signatureTypeTH)
 import NammaDSL.Lib.Interpreter (flattenInfixChains, interpreter, interpreterRaw, pprint', separateBracedClauses)
 import NammaDSL.Lib.Types (runQ)
@@ -86,7 +90,27 @@ main = do
   checkMaybeSignature
   checkDashboardAuthCustomDir
   checkWhereIsNotAClause
+  checkExistenceQueries
   compareSingleEndpointPrint
+
+checkExistenceQueries :: IO ()
+checkExistenceQueries = do
+  let storageRead = def {domainTypeModulePrefix = "Domain.Types", beamTypeModulePrefix = "Storage.Beam", queryModulePrefix = "Storage.Queries", sqlMapper = [("Text", "text"), ("UTCTime", "timestamp with time zone")], storageDefaultTypeImportMapper = [("Text", "Kernel.Prelude"), ("Maybe", "Kernel.Prelude"), ("UTCTime", "Kernel.Prelude")]}
+  tableDefs <- storageParser storageRead "./tests/existence-query.yaml"
+  src <- case generateBeamQueries (DefaultImports [] [] [] BEAM_QUERIES) storageRead <$> tableDefs of
+    [DefaultQueryFile code] -> pure $ unwords $ words $ show $ readOnlyCode code
+    _ -> fail "expected one plain query module"
+  let section name = T.unpack $ T.take 700 $ snd $ T.breakOn (T.pack (name <> " ::")) $ T.pack src
+      byStatus = takeWhile (/= '#') $ section "existsByDriverIdAndStatus"
+      active = takeWhile (/= '#') $ section "existsActiveByDriverId"
+  putStrLn byStatus
+  putStrLn active
+  check "existence query returns Bool" $ "m Bool" `isInfixOf` byStatus
+  check "existence query calls atLeastOneExist" $ "atLeastOneExist [" `isInfixOf` byStatus
+  check "_now is bound when the where clause uses it" $ "_now <- getCurrentTime" `isInfixOf` active
+  check "_now is not a parameter" $ "existsActiveByDriverId driverId =" `isInfixOf` active
+  where
+    check msg ok = unless ok $ fail msg
 
 compareSingleEndpointPrint :: IO ()
 compareSingleEndpointPrint = do

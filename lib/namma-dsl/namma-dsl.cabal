@@ -14,6 +14,12 @@ maintainer:     nammayatri
 copyright:      2024 Juspay Technologies Private Limited
 license:        AllRightsReserved
 build-type:     Simple
+extra-source-files:
+    tests/api.yaml
+    tests/dashboard-api.yaml
+    tests/existence-query.yaml
+    tests/single-endpoint-api.yaml
+    tests/storage.yaml
 
 source-repository head
   type: git
