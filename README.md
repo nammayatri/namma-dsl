@@ -696,6 +696,20 @@ import "dashboard-api" Domain.Types.DataType1
                 - status: NEW|CIM
                 - id|B
           ```
+- Current time in a where clause: use `_now` inside a `CIM` constant, and the generated query binds it with `getCurrentTime`.
+    ```yaml
+    - gt:
+        - associatedTill: (Just _now)|CIM
+    ```
+- Existence check: `kvFunction: atLeastOneExist` generates a query that returns `Bool`. It is `True` when any number of rows match the where clause, and it reads the database only when no live Redis row matches. It takes no `params` or `orderBy`.
+    ```yaml
+    existsByRiderIdAndStatus:
+      kvFunction: atLeastOneExist
+      where:
+        and:
+          - riderId
+          - in: [status]
+    ```
 - List of where operators:
     - and
     - or

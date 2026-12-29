@@ -559,7 +559,8 @@ generateBeamQuery storageRead allHaskellFields tableNameHaskell query = do
     monadicToTTypeTransformerCode (Just paramFieldNames)
     let queryParams = generateQueryParams allHaskellFields (query.params)
         isUpdatedAtPresent = any (("updatedAt" ==) . fst) paramFieldNames
-    generateBeamFunctionCall query.kvFunction isUpdatedAtPresent $ queryParams <> [TH.listE genWhereClause] <> orderAndLimit query
+        bindsNow = ("update" `isPrefixOf` query.kvFunction && isUpdatedAtPresent) || whereClauseUsesNow query.whereClause
+    generateBeamFunctionCall query.kvFunction bindsNow $ queryParams <> [TH.listE genWhereClause] <> orderAndLimit query
   where
     getNormalFields :: QueryParam -> [(String, Maybe String)]
     getNormalFields (QueryParam qpName _ ext isBeam) =
@@ -642,7 +643,10 @@ generateQueryReturnType storageRead kvFunction tableNameHaskell = do
     else
       if kvFunction `elem` (["findAllWithKV", "findAllWithKVScheduler", "findAllWithDb", "findAllWithKVAndConditionalDB"] <> kvFunctionsWithOptions)
         then TH.listT ~~ dType
-        else _UnitType
+        else
+          if kvFunction == "atLeastOneExist"
+            then cT "Bool"
+            else _UnitType
 
 -- getWhereClauseFieldNamesAndTypes :: WhereClause -> [(String, String)]
 -- getWhereClauseFieldNamesAndTypes EmptyWhere = []
@@ -666,9 +670,17 @@ getFnParamNameAndType (QueryParam name tp Nothing _) = [(name, tp)]
 getFnParamNameAndType (QueryParam _ _ (Just (Variable n t)) _) = [(n, t)]
 getFnParamNameAndType (QueryParam _ _ (Just (Constant _ _)) _) = []
 
+whereClauseUsesNow :: WhereClause -> Bool
+whereClauseUsesNow = \case
+  EmptyWhere -> False
+  Leaf (qp, _) -> case qp.qpExtParam of
+    Just (Constant val PImportedData) -> "_now" `elem` words (map (\c -> if c `elem` ("()[]," :: String) then ' ' else c) val)
+    _ -> False
+  Query (_, clauses) -> any whereClauseUsesNow clauses
+
 generateBeamFunctionCall :: String -> Bool -> [Q TH.Exp] -> Writer TH.Stmt
-generateBeamFunctionCall kvFunction isUpdatedAtPresent params = do
-  when ("update" `isPrefixOf` kvFunction && isUpdatedAtPresent) $ do
+generateBeamFunctionCall kvFunction bindsNow params = do
+  when bindsNow $ do
     vP "_now" <-- vE "getCurrentTime"
   noBindSW $ TH.appendE $ vE kvFunction NE.:| params
 
