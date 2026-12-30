@@ -710,6 +710,17 @@ import "dashboard-api" Domain.Types.DataType1
           - riderId
           - in: [status]
     ```
+- List of primary keys, Redis first: `kvFunction: findAllWithKVInBatch` reads Redis once and queries the database only for the keys with no live Redis row. `findAllWithKV` queries the database on every call. An empty list returns no rows and reads nothing.
+    ```yaml
+    findAllByIds:
+      kvFunction: findAllWithKVInBatch
+      where:
+        in: [id]
+    ```
+    The generator stops with an error unless all of these are true. Use `findAllWithKV` for anything else.
+    - The table has one primary key column, and it is plain `Text`.
+    - The where clause is only `in` on that primary key. No other condition is allowed: a Redis row that fails an extra filter would count as not found, and an older database row could be returned.
+    - There is no `params`, `orderBy` or `fullObjectAsParam`.
 - List of where operators:
     - and
     - or

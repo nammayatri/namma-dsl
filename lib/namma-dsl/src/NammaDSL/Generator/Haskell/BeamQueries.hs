@@ -560,7 +560,9 @@ generateBeamQuery storageRead allHaskellFields tableNameHaskell query = do
     let queryParams = generateQueryParams allHaskellFields (query.params)
         isUpdatedAtPresent = any (("updatedAt" ==) . fst) paramFieldNames
         bindsNow = ("update" `isPrefixOf` query.kvFunction && isUpdatedAtPresent) || whereClauseUsesNow query.whereClause
-    generateBeamFunctionCall query.kvFunction bindsNow $ queryParams <> [TH.listE genWhereClause] <> orderAndLimit query
+    if query.kvFunction == kvFunctionInBatch
+      then generateInBatchCall allHaskellFields query genWhereClause
+      else generateBeamFunctionCall query.kvFunction bindsNow $ queryParams <> [TH.listE genWhereClause] <> orderAndLimit query
   where
     getNormalFields :: QueryParam -> [(String, Maybe String)]
     getNormalFields (QueryParam qpName _ ext isBeam) =
@@ -580,6 +582,26 @@ generateBeamQuery storageRead allHaskellFields tableNameHaskell query = do
     getNormalFieldsFromWhereClause (Query (_, clauses)) = concatMap getNormalFieldsFromWhereClause clauses
 
     genWhereClause = generateClause allHaskellFields query.takeFullObjectAsInput query.whereClause
+
+-- | Calls 'findAllWithKVInBatch' with the key column, the requested keys and the clause for some of the keys.
+-- An empty list returns no rows without the call, because the function throws an error when the clause has no key.
+-- The parser has already checked that the where clause is only an IN list on the primary key.
+generateInBatchCall :: [FieldDef] -> QueryDef -> [Q TH.Exp] -> Writer TH.Stmt
+generateInBatchCall allFields query whereClause =
+  case [(param, bField) | param <- getWhereClauseQueryParam query.whereClause, field <- allFields, fieldName field == param.qpName, bField <- beamFields field] of
+    [(param, bField)] -> do
+      let column = vE ("Beam." <> bFieldName bField)
+          argName = case param.qpExtParam of
+            Just (Variable name _) -> name
+            _ -> param.qpName
+          keys = parenE $ correctEqField (Just argName) param.qpName param.qpType bField
+          clauseForKeys = parenE $ TH.lamEE [vP "missedKeys"] $ TH.listE [cE "Se.Is" ~* column ~$ operator In ~* vE "missedKeys"]
+      noBindSW $
+        TH.CondE
+          <$> (vE "null" ~* vE argName)
+          <*> (vE "pure" ~* TH.listE [])
+          <*> TH.appendE (vE kvFunctionInBatch NE.:| [TH.listE whereClause, column, keys, clauseForKeys])
+    _ -> error $ kvFunctionInBatch <> " needs exactly one primary key in the where clause: " <> query.queryName
 
 orderAndLimit :: QueryDef -> [Q TH.Exp]
 orderAndLimit query = do
@@ -641,7 +663,7 @@ generateQueryReturnType storageRead kvFunction tableNameHaskell = do
   if kvFunction `elem` ["findOneWithKV", "findOneWithKVScheduler", "findOneWithDb"]
     then cT "Maybe" ~~ dType
     else
-      if kvFunction `elem` (["findAllWithKV", "findAllWithKVScheduler", "findAllWithDb", "findAllWithKVAndConditionalDB"] <> kvFunctionsWithOptions)
+      if kvFunction `elem` (["findAllWithKV", "findAllWithKVScheduler", "findAllWithDb", "findAllWithKVAndConditionalDB", kvFunctionInBatch] <> kvFunctionsWithOptions)
         then TH.listT ~~ dType
         else
           if kvFunction == "atLeastOneExist"

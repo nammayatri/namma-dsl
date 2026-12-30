@@ -1,0 +1,25 @@
+imports: {}
+
+Vehicle:
+  tableName: vehicle
+  fields:
+    driverId: Id Vehicle
+    registrationNo: Text
+    active: Bool
+  constraints:
+    driverId: PrimaryKey
+    registrationNo: SecondaryKey
+  queries:
+    findByRegistrationNo:
+      kvFunction: findOneWithKV
+      where: registrationNo
+    findAllByDriverIds:
+      kvFunction: findAllWithKVInBatch
+      where:
+        in: [driverId]
+    findAllByRenamedDriverIds:
+      kvFunction: findAllWithKVInBatch
+      where:
+        and:
+          - in:
+              - driverId: driverIds|E

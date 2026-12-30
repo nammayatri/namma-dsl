@@ -431,6 +431,7 @@ parseQueries = do
         orderBy <- forM (queryDataObj ^? ix acc_orderBy) $ parseOrderBy moduleName queryName kvFunction fields
         let takeFullObjectAsParam = fromMaybe False (queryDataObj ^? ix acc_fullObjectAsParam . _Bool)
             typeConstraint = queryDataObj ^? ix acc_typeConstraint . _String
+        when (kvFunction == kvFunctionInBatch) $ validateInBatchQuery moduleName queryName fields params whereClause takeFullObjectAsParam
         pure $ QueryDef queryName kvFunction params whereClause orderBy takeFullObjectAsParam typeConstraint
   case mbQueries of
     Just queries -> do
@@ -453,6 +454,40 @@ parseQueries = do
                 )
                 searchUpdatedAtType
         else params
+
+    -- findAllWithKVInBatch takes a key found in Redis as complete and reads Postgres only for the other keys.
+    -- That is right only for a lookup by the whole primary key and nothing else:
+    --   * by another column, rows that are only in Postgres are missed;
+    --   * with an extra filter, a Redis row that fails it counts as not found, and an older Postgres row can be returned.
+    validateInBatchQuery :: String -> String -> [FieldDef] -> [QueryParam] -> WhereClause -> Bool -> StorageParserM ()
+    validateInBatchQuery moduleName queryName fields params whereClause takeFullObjectAsParam = do
+      let primaryKeyFields = [(field, bField) | field <- fields, bField <- beamFields field, any (`elem` bConstraints bField) [PrimaryKey, Forced PrimaryKey]]
+          invalid reason =
+            throwError . YamlError $
+              "Module name: " <> moduleName <> "; query name: " <> queryName <> ": invalid use of " <> kvFunctionInBatch <> ": " <> reason <> "; recommended function: findAllWithKV"
+      case primaryKeyFields of
+        [(field, bField)] -> do
+          let keyName = fieldName field
+          when (length (beamFields field) /= 1 || bFieldType bField /= "Kernel.Prelude.Text" || isJust (bToTType bField) || not (null (bfieldExtractor bField))) $
+            invalid $ "the primary key " <> keyName <> " must be a plain Text column"
+          unless (isInListOn keyName whereClause) $
+            invalid $ "the where clause must be only `in: " <> keyName <> "`, a list of primary keys with no other condition"
+          unless (null params) $ invalid "it takes no params"
+          when takeFullObjectAsParam $ invalid "it takes a list of keys, not the full object"
+        [] -> invalid "the table has no primary key"
+        _ -> invalid $ "the table has a composite primary key (" <> L.intercalate ", " (map (bFieldName . snd) primaryKeyFields) <> ")"
+
+    -- True only for one IN list on the given field. A single clause may be wrapped, e.g. `and: [in: [id]]`.
+    isInListOn :: String -> WhereClause -> Bool
+    isInListOn keyName = \case
+      Leaf (QueryParam name _ ext isBeam, Just In) -> name == keyName && not isBeam && maybe True isVariable ext
+      Query (oper, [clause]) | oper `elem` [And, In] -> isInListOn keyName clause
+      _ -> False
+
+    isVariable :: Param -> Bool
+    isVariable = \case
+      Variable _ _ -> True
+      Constant _ _ -> False
 
     parseOrderBy :: String -> String -> String -> [FieldDef] -> Value -> StorageParserM (String, Order)
     parseOrderBy moduleName queryName kvFunction _ _

@@ -297,6 +297,10 @@ data SqlReportedChanges = SqlReportedChanges
   }
   deriving (Show)
 
+-- | Redis-first find-all by a list of primary keys. Postgres is read only for the keys with no live Redis row.
+kvFunctionInBatch :: String
+kvFunctionInBatch = "findAllWithKVInBatch"
+
 kvFunctionsWithOptions :: [String]
 kvFunctionsWithOptions =
   [ "findAllWithOptionsKV",
