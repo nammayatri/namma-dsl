@@ -18,6 +18,7 @@ extra-source-files:
     tests/api.yaml
     tests/dashboard-api.yaml
     tests/existence-query.yaml
+    tests/in-batch-query.yaml
     tests/single-endpoint-api.yaml
     tests/storage.yaml
 

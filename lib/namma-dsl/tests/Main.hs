@@ -2,12 +2,14 @@ module Main where
 
 -- import NammaDSL.App
 -- import NammaDSL.DSL.Parser.Storage (SQL_MANIPULATION, sqlCleanedLineParser)
-import Control.Monad (unless)
+import Control.Exception (SomeException, evaluate, try)
+import Control.Monad (forM_, unless)
+import Data.Default (def)
 import Data.List (isInfixOf, isPrefixOf)
 import Data.Maybe (fromMaybe)
-import Data.Default (def)
 import qualified Data.Set as Set
 import qualified Data.Text as T
+import GHC.IO.Handle (hDuplicate, hDuplicateTo)
 import NammaDSL.Config (ApiKind (..), DefaultImports (..), GenerationType (BEAM_QUERIES))
 import NammaDSL.DSL.Parser.API (apiParser')
 import NammaDSL.DSL.Parser.Storage (storageParser)
@@ -19,6 +21,8 @@ import NammaDSL.Generator.Haskell.Common (ApiSignatureUnit (..), ApiUnit (..), s
 import NammaDSL.Lib.Interpreter (flattenInfixChains, interpreter, interpreterRaw, pprint', separateBracedClauses)
 import NammaDSL.Lib.Types (runQ)
 import NammaDSL.Utils (dashboardAuthCustomHandlerDirectory)
+import System.Directory (removeFile)
+import System.IO (IOMode (WriteMode), hClose, hFlush, openFile, stderr)
 import Prelude
 
 -- storageYamlFilePath :: FilePath
@@ -91,7 +95,83 @@ main = do
   checkDashboardAuthCustomDir
   checkWhereIsNotAClause
   checkExistenceQueries
+  checkInBatchQueries
+  checkInBatchValidation
   compareSingleEndpointPrint
+
+inBatchStorageRead :: StorageRead
+inBatchStorageRead = def {domainTypeModulePrefix = "Domain.Types", beamTypeModulePrefix = "Storage.Beam", queryModulePrefix = "Storage.Queries", sqlMapper = [("Text", "text"), ("Bool", "boolean")], storageDefaultTypeImportMapper = [("Text", "Kernel.Prelude"), ("Bool", "Kernel.Prelude"), ("Id", "Kernel.Types.Id")]}
+
+checkInBatchQueries :: IO ()
+checkInBatchQueries = do
+  tableDefs <- storageParser inBatchStorageRead "./tests/in-batch-query.yaml"
+  src <- case generateBeamQueries (DefaultImports [] [] [] BEAM_QUERIES) inBatchStorageRead <$> tableDefs of
+    [DefaultQueryFile code] -> pure $ unwords $ words $ show $ readOnlyCode code
+    _ -> fail "expected one plain query module"
+  let section name = T.unpack $ T.take 520 $ snd $ T.breakOn (T.pack (name <> " ::")) $ T.pack src
+      plain = section "findAllByDriverIds"
+      renamed = section "findAllByRenamedDriverIds"
+  putStrLn plain
+  putStrLn renamed
+  check "takes a list of ids" $ "[Kernel.Types.Id.Id Domain.Types.Vehicle.Vehicle] ->" `isInfixOf` plain
+  check "returns a list" $ "m [Domain.Types.Vehicle.Vehicle]" `isInfixOf` plain
+  check "calls findAllWithKVInBatch with the clause" $ "findAllWithKVInBatch [Se.Is Beam.driverId $ Se.In (Kernel.Types.Id.getId <$> driverId)] Beam.driverId" `isInfixOf` plain
+  check "builds the clause for the missing keys" $ "missedKeys -> [Se.Is Beam.driverId $ Se.In missedKeys]" `isInfixOf` plain
+  check "an empty list returns no rows without the call" $ "if null driverId then pure [] else findAllWithKVInBatch" `isInfixOf` plain
+  check "uses the renamed argument" $ "Beam.driverId (Kernel.Types.Id.getId <$> driverIds)" `isInfixOf` renamed
+  where
+    check msg ok = unless ok $ fail ("FAILED: " <> msg)
+
+-- Anything but a plain IN list on a single Text primary key must stop the generator.
+checkInBatchValidation :: IO ()
+checkInBatchValidation = do
+  good <- readFile "./tests/in-batch-query.yaml"
+  let header = unlines $ takeWhile (/= "  queries:") $ lines good
+      compositeHeader = T.unpack $ T.replace (T.pack "registrationNo: SecondaryKey") (T.pack "registrationNo: PrimaryKey") $ T.pack header
+      noKeyHeader = T.unpack $ T.replace (T.pack "    driverId: PrimaryKey\n") T.empty $ T.pack header
+      boolKeyHeader = T.unpack $ T.replace (T.pack "driverId: Id Vehicle") (T.pack "driverId: Bool") $ T.pack header
+      query rest = unlines $ ["  queries:", "    badQuery:", "      kvFunction: findAllWithKVInBatch"] <> map ("      " <>) rest
+      inKey = ["where:", "  in: [driverId]"]
+      cases =
+        [ ("secondary key", "only `in: driverId`", header <> query ["where:", "  in: [registrationNo]"]),
+          ("eq on the primary key", "only `in: driverId`", header <> query ["where: driverId"]),
+          ("negated list", "only `in: driverId`", header <> query ["where:", "  not_in: [driverId]"]),
+          ("extra filter", "only `in: driverId`", header <> query ["where:", "  and:", "    - in: [driverId]", "    - active"]),
+          ("or clause", "only `in: driverId`", header <> query ["where:", "  or:", "    - in: [driverId]", "    - registrationNo"]),
+          ("no where clause", "only `in: driverId`", header <> query []),
+          ("params", "takes no params", header <> query (["params: [active]"] <> inKey)),
+          ("orderBy", "invalid kv function for ordered query", header <> query (inKey <> ["orderBy: registrationNo"])),
+          ("full object", "not the full object", header <> query (inKey <> ["fullObjectAsParam: true"])),
+          ("composite primary key", "composite primary key", compositeHeader <> query inKey),
+          ("no primary key", "no primary key", noKeyHeader <> query inKey),
+          ("primary key that is not Text", "plain Text column", boolKeyHeader <> query inKey)
+        ]
+  forM_ cases $ \(name, expected, yaml) -> do
+    let path = "./tests/in-batch-invalid.tmp.yaml"
+    writeFile path yaml
+    (result, output) <- withStderr $ try (storageParser inBatchStorageRead path >>= \defs -> evaluate (length (show defs)))
+    removeFile path
+    case result :: Either SomeException Int of
+      Right _ -> fail ("FAILED: accepted an invalid query: " <> name)
+      Left err -> unless (expected `isInfixOf` (output <> show err)) $ fail ("FAILED: wrong error for " <> name <> ": " <> output <> show err)
+  where
+    -- The parser prints its error to stderr and exits, so the message has to be read from there.
+    withStderr :: IO a -> IO (a, String)
+    withStderr action = do
+      let logPath = "./tests/in-batch-stderr.tmp"
+      hFlush stderr
+      saved <- hDuplicate stderr
+      logHandle <- openFile logPath WriteMode
+      hDuplicateTo logHandle stderr
+      hClose logHandle
+      res <- action
+      hFlush stderr
+      hDuplicateTo saved stderr
+      hClose saved
+      output <- readFile logPath
+      _ <- evaluate (length output)
+      removeFile logPath
+      pure (res, output)
 
 checkExistenceQueries :: IO ()
 checkExistenceQueries = do
